@@ -1062,6 +1062,7 @@ function normalizeRuntimeState(state) {
     if (!Array.isArray(state.skills)) state.skills = [];
     if (!Array.isArray(state.inventory)) state.inventory = [];
     state.inventory = normalizeInventory(state.inventory);
+    state.inventoryBags = normalizeInventoryBags(state.inventoryBags, state.inventory);
     state.effects = normalizeEffects(state.effects);
 
     const normalizedStats = {};
@@ -5724,8 +5725,8 @@ function openEffectModal({ character = null, effect = null } = {}) {
 
 /* ---- AI-facing effect formatting ------------------------------------ */
 
-function renderActiveEffectsLines(state, context = SillyTavern.getContext()) {
-    const effects = getActiveEffects(state);
+function renderActiveEffectsLines(state, context = SillyTavern.getContext(), { promptOnly = false } = {}) {
+    const effects = promptOnly ? getPromptVisibleActiveEffects(state) : getActiveEffects(state);
     if (!effects.length) return [];
 
     return effects.map(effect => {
@@ -7278,7 +7279,18 @@ function computeStatePatch(state, update, opts = {}) {
     ========================================================= */
 
     if (Array.isArray(update.inventory)) {
-        state.inventory = normalizeInventory(update.inventory);
+        /* Whole-list replace from the AI: strip user-owned bag/permission
+           fields from the payload and keep them from matching existing
+           items so the model can never move or unlock them. */
+        state.inventory = normalizeInventory(
+            update.inventory.map(item => {
+                const copy = { ...item };
+                delete copy.bag;
+                delete copy.aiCanEquip;
+                delete copy.aiCanUnequip;
+                return copy;
+            })
+        );
     } else if (
         update.inventory &&
         typeof update.inventory === "object"
@@ -7301,69 +7313,80 @@ function computeStatePatch(state, update, opts = {}) {
                 if (!operation || typeof operation !== "object") continue;
 
                 if (operation.add === true) {
-                    addInventoryItem(state, { ...operation, name });
+                    addInventoryItem(state, { ...operation, name }, { ai: true });
                     continue;
                 }
 
                 if (operation.update === true) {
-                    updateInventoryItem(state, { name, ...operation });
+                    updateInventoryItem(state, { name, ...operation }, { ai: true });
                     continue;
                 }
 
                 if (operation.remove === true) {
-                    removeInventoryItem(state, name);
+                    removeInventoryItem(state, name, { ai: true });
                 } else if (operation.remove && typeof operation.remove === "object") {
-                    removeInventoryItem(state, { name, ...operation.remove });
+                    removeInventoryItem(state, { name, ...operation.remove }, { ai: true });
                 }
             }
         } else {
             if (inventoryOps.clear === true) {
-                state.inventory = [];
+                /* AI clear wipes only the visible inventory; hidden-bag
+                   items are user-owned storage and stay. */
+                state.inventory = state.inventory.filter(item => isItemBagHidden(state, item));
             }
 
             if (Array.isArray(inventoryOps.set)) {
-                state.inventory = normalizeInventory(inventoryOps.set);
+                state.inventory = normalizeInventory([
+                    ...inventoryOps.set.map(item => {
+                        const copy = { ...item };
+                        delete copy.bag;
+                        delete copy.aiCanEquip;
+                        delete copy.aiCanUnequip;
+                        return copy;
+                    }),
+                    ...state.inventory.filter(item => isItemBagHidden(state, item))
+                ]);
             }
 
             if (Array.isArray(inventoryOps.add)) {
                 for (const item of inventoryOps.add) {
-                    addInventoryItem(state, item);
+                    addInventoryItem(state, item, { ai: true });
                 }
             } else if (inventoryOps.add && typeof inventoryOps.add === "object") {
                 for (const [name, value] of Object.entries(inventoryOps.add)) {
                     if (value === true) {
-                        addInventoryItem(state, { name, quantity: 1 });
+                        addInventoryItem(state, { name, quantity: 1 }, { ai: true });
                         continue;
                     }
 
                     if (value && typeof value === "object") {
-                        addInventoryItem(state, { ...value, name: String(value.name ?? name) });
+                        addInventoryItem(state, { ...value, name: String(value.name ?? name) }, { ai: true });
                     }
                 }
             }
 
             if (Array.isArray(inventoryOps.update)) {
                 for (const item of inventoryOps.update) {
-                    updateInventoryItem(state, item);
+                    updateInventoryItem(state, item, { ai: true });
                 }
             } else if (inventoryOps.update && typeof inventoryOps.update === "object") {
                 for (const [name, value] of Object.entries(inventoryOps.update)) {
                     if (value && typeof value === "object") {
-                        updateInventoryItem(state, { name, ...value });
+                        updateInventoryItem(state, { name, ...value }, { ai: true });
                     }
                 }
             }
 
             if (Array.isArray(inventoryOps.remove)) {
                 for (const target of inventoryOps.remove) {
-                    removeInventoryItem(state, target);
+                    removeInventoryItem(state, target, { ai: true });
                 }
             } else if (inventoryOps.remove && typeof inventoryOps.remove === "object") {
                 for (const [name, value] of Object.entries(inventoryOps.remove)) {
                     if (value === true) {
-                        removeInventoryItem(state, name);
+                        removeInventoryItem(state, name, { ai: true });
                     } else if (value && typeof value === "object") {
-                        removeInventoryItem(state, { name, ...value });
+                        removeInventoryItem(state, { name, ...value }, { ai: true });
                     }
                 }
             }
@@ -7769,7 +7792,14 @@ function removeSkillFromState(state, target) {
    INVENTORY HELPERS
 ========================================================= */
 
-function addInventoryItem(state, item) {
+function addInventoryItem(state, item, { ai = false } = {}) {
+    if (ai) {
+        /* Bag assignment and AI-permission flags are user-owned. */
+        delete item?.bag;
+        delete item?.aiCanEquip;
+        delete item?.aiCanUnequip;
+    }
+
     const normalized = normalizeInventoryItem(item);
     if (!normalized || normalized.quantity <= 0) {
         reportOperationRejection("item add skipped: missing name or non-positive quantity");
@@ -7797,13 +7827,18 @@ function addInventoryItem(state, item) {
 
     if (!current.equippable) {
         current.equipped = false;
-    } else if (normalized.equipped) {
-        current.equipped = true;
+    } else if (normalized.equipped && (!ai || current.aiCanEquip !== false)) {
+        /* Locked item: the model may not equip it. */
+        if (ai && current.aiCanEquip === false) {
+            reportOperationRejection(`item "${current.name}" equip skipped: the user forbade the AI from equipping it.`);
+        } else {
+            current.equipped = true;
+        }
     }
 }
 
 
-function updateInventoryItem(state, item) {
+function updateInventoryItem(state, item, { ai = false } = {}) {
     if (!item || typeof item !== "object") {
         reportOperationRejection("item update skipped: payload is not an object");
         return;
@@ -7813,6 +7848,12 @@ function updateInventoryItem(state, item) {
     if (!targetName) {
         reportOperationRejection("item update skipped: missing or empty item name");
         return;
+    }
+
+    if (ai) {
+        delete item.bag;
+        delete item.aiCanEquip;
+        delete item.aiCanUnequip;
     }
 
     const index = state.inventory.findIndex(
@@ -7828,6 +7869,22 @@ function updateInventoryItem(state, item) {
     }
 
     const current = state.inventory[index];
+
+    if (ai && isItemBagHidden(state, current)) {
+        reportOperationRejection(`item update skipped: "${targetName}" is in a hidden inventory the AI cannot see.`);
+        return;
+    }
+
+    /* User-locked equip state: the model's equip/unequip is rejected. */
+    if (ai && typeof item.equipped === "boolean" && item.equipped !== Boolean(current.equipped)) {
+        if (current.equipped && current.aiCanUnequip === false) {
+            reportOperationRejection(`item "${current.name}" unequip skipped: the user forbade the AI from unequipping it.`);
+            delete item.equipped;
+        } else if (!current.equipped && current.aiCanEquip === false) {
+            reportOperationRejection(`item "${current.name}" equip skipped: the user forbade the AI from equipping it.`);
+            delete item.equipped;
+        }
+    }
 
     if (typeof item.description === "string") {
         current.description = item.description;
@@ -7869,7 +7926,13 @@ function updateInventoryItem(state, item) {
 }
 
 
-function removeInventoryItem(state, target) {
+function removeInventoryItem(state, target, { ai = false } = {}) {
+    if (ai) {
+        delete target?.bag;
+        delete target?.aiCanEquip;
+        delete target?.aiCanUnequip;
+    }
+
     const name =
         typeof target === "string"
             ? target.trim()
@@ -7886,6 +7949,11 @@ function removeInventoryItem(state, target) {
 
     if (index < 0) {
         reportOperationRejection(`item remove skipped: no item named "${name}"`);
+        return;
+    }
+
+    if (ai && isItemBagHidden(state, state.inventory[index])) {
+        reportOperationRejection(`item remove skipped: "${name}" is in a hidden inventory the AI cannot see.`);
         return;
     }
 
@@ -7908,6 +7976,72 @@ function removeInventoryItem(state, target) {
     if (state.inventory[index].quantity <= 0) {
         state.inventory.splice(index, 1);
     }
+}
+
+/* =========================================================
+   INVENTORY SECTIONS ("bags") + AI equip permissions
+   state.inventoryBags = { [bagName]: { hidden: boolean } }.
+   "" (default inventory) is always visible. A HIDDEN bag is invisible
+   to the model: its items never enter prompts and AI updates targeting
+   them are rejected as "not found" — the bag is user-owned storage.
+   The AI can never create, rename, hide or fill bags.
+========================================================= */
+
+function normalizeInventoryBags(rawBags, inventory = []) {
+    const bags = rawBags && typeof rawBags === "object" && !Array.isArray(rawBags)
+        ? rawBags
+        : {};
+
+    const result = {};
+    const names = new Set([
+        ...Object.keys(bags),
+        ...(Array.isArray(inventory) ? inventory.map(item => String(item?.bag || "").trim()).filter(Boolean) : [])
+    ]);
+
+    for (const name of names) {
+        if (!name) continue;
+        result[name] = { hidden: bags[name]?.hidden === true };
+    }
+
+    return result;
+}
+
+function isItemBagHidden(state, item) {
+    const bag = String(item?.bag || "").trim();
+    if (!bag) return false;
+    return state?.inventoryBags?.[bag]?.hidden === true;
+}
+
+/* Inventory as the model sees it: hidden-bag items excluded. Used by
+   prompts and state_get; the real state (UI, mechanics) keeps them. */
+function getPromptVisibleInventory(state) {
+    return (Array.isArray(state?.inventory) ? state.inventory : [])
+        .filter(item => !isItemBagHidden(state, item));
+}
+
+/* Active effects as the model sees them: effects contributed by items
+   in hidden bags are hidden too (the item must not leak). */
+function getPromptVisibleActiveEffects(state) {
+    const hiddenItemNames = new Set(
+        (Array.isArray(state?.inventory) ? state.inventory : [])
+            .filter(item => isItemBagHidden(state, item))
+            .map(item => item.name)
+    );
+
+    const hiddenItemEffectIds = new Set();
+    for (const item of state?.inventory || []) {
+        if (!hiddenItemNames.has(item.name)) continue;
+        for (let index = 0; index < (item.effects || []).length; index++) {
+            const def = normalizeItemEffectDefinition(item.effects[index], index, item.name);
+            if (!def || def.mode === "passive") continue;
+            hiddenItemEffectIds.add(`item:${item.name}:${def.rawId || def.fallbackId}`);
+        }
+    }
+
+    return getActiveEffects(state).filter(effect =>
+        !hiddenItemEffectIds.has(effect.id) &&
+        !hiddenItemNames.has(effect.itemName || "")
+    );
 }
 
 /* =========================================================
@@ -12171,6 +12305,7 @@ function renderCharacterStateBlock(character, state, isCurrentCharacter, skipSta
             '<STATE_UPDATE>{"character":"Bruno","inventory":{"add":[{"name":"Leather Jacket","quantity":1,"description":"Warm, worn at the elbows.","equippable":true,"equipped":true}],"update":[{"name":"Iron Sword","equipped":false}]}}</STATE_UPDATE>',
             '<STATE_UPDATE>{"character":"Bruno","inventory":{"remove":[{"name":"Potion","quantity":2}]}}</STATE_UPDATE>',
             '<STATE_UPDATE>{"character":"Bruno","inventory":{"remove":["Potion"]}}</STATE_UPDATE>',
+            "Only items listed in the INVENTORY section exist for you: a rejected equip/unequip or 'not found' answer means the user locked the item or keeps it in a private storage — never retry, never invent such items.",
             "",
             "Only one <STATE_UPDATE> block per response.",
             'Each state above belongs ONLY to the character named in its "character" field.',
@@ -13924,16 +14059,18 @@ function appendSkillsInventoryEffectsSections(lines, state) {
     }
 
     lines.push("", "INVENTORY:");
-    if (Array.isArray(state?.inventory) && state.inventory.length) {
-        for (const item of state.inventory) {
-            lines.push(`- ${item.name}: quantity=${item.quantity ?? 1}, equippable=${Boolean(item.equippable)}, equipped=${Boolean(item.equipped)}, description=${item.description || ""}`);
+    const visibleInventory = getPromptVisibleInventory(state);
+    if (visibleInventory.length) {
+        for (const item of visibleInventory) {
+            const bag = String(item.bag || "").trim();
+            lines.push(`- ${item.name}: quantity=${item.quantity ?? 1}, equippable=${Boolean(item.equippable)}, equipped=${Boolean(item.equipped)}${bag ? `, bag=${bag}` : ""}, description=${item.description || ""}`);
         }
     } else {
         lines.push("- None");
     }
 
     lines.push("", "ACTIVE EFFECTS:");
-    const effectLines = renderActiveEffectsLines(state);
+    const effectLines = renderActiveEffectsLines(state, undefined, { promptOnly: true });
     if (effectLines.length) {
         lines.push(...effectLines);
     } else {
@@ -19359,6 +19496,10 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
         addInventoryEditorRow(overlay);
     });
 
+    document.getElementById("cs-bags-btn")?.addEventListener("click", () => {
+        openBagsModal(overlay);
+    });
+
     document.getElementById("cs-dict-skills")?.addEventListener("click", () => {
         openDictionaryPicker("skills", data => {
             const row = addSkillEditorRow(overlay);
@@ -20446,7 +20587,9 @@ globalThis.__csFeaturesForTests = {
     /* once-effects / item effects (one-time & repeating) */
     applyStateUpdate: (update, character) => applyStateUpdate(update, character),
     getLiveStateForEntity: character => getLiveStateForEntity(character),
-    runEffectExpiry: (context, messageIndex, opts) => runEffectExpiry(context, messageIndex, opts)
+    runEffectExpiry: (context, messageIndex, opts) => runEffectExpiry(context, messageIndex, opts),
+    getPromptVisibleInventory: state => getPromptVisibleInventory(state),
+    getPromptVisibleActiveEffects: state => getPromptVisibleActiveEffects(state)
 };
 
 /* Delegated quick-edit / pin handling for a view-mode sheet. */
@@ -22703,17 +22846,23 @@ function readEditorFormIntoState(overlay, state) {
 
         if (!name && !description.trim()) continue;
 
+        const bag = row.querySelector(".cs-edit-item-bag")?.value.trim() || "";
+
         state.inventory.push({
             name: name || "Unnamed Item",
             quantity,
             description,
             equippable,
             equipped,
+            bag,
+            aiCanEquip: row.querySelector(".cs-edit-item-ai-equip")?.checked !== false,
+            aiCanUnequip: row.querySelector(".cs-edit-item-ai-unequip")?.checked !== false,
             effects: readItemEffectsFromRow(row, previousItemsByName.get(name)?.effects || [])
         });
     }
 
     state.inventory = normalizeInventory(state.inventory);
+    state.inventoryBags = normalizeInventoryBags(state.inventoryBags, state.inventory);
 
     state.customText =
         overlay.querySelector("#cs-edit-custom")?.value || "";
@@ -23276,10 +23425,27 @@ function renderInventoryView(state) {
         return `<div class="cs-empty-card"><div class="cs-empty-text">${escapeHtml(csT("No items"))}</div></div>`;
     }
 
-    return state.inventory.map(item => {
-        const equipBadge = item.equippable
-            ? `<span class="${item.equipped ? "cs-equipped-check" : "cs-equipped-cross"}" title="${item.equipped ? csH("Equipped") : csH("Not equipped")}">${item.equipped ? "✓" : "✕"}</span>`
-            : "";
+    /* Group by bag: the default inventory first, then named bags with a
+       header (a hidden bag gets an "invisible to AI" badge). */
+    const bags = [""];
+    for (const item of state.inventory) {
+        const bag = String(item.bag || "").trim();
+        if (bag && !bags.includes(bag)) bags.push(bag);
+    }
+
+    return bags.map(bag => {
+        const items = state.inventory.filter(item => String(item.bag || "").trim() === bag);
+        const hidden = bag && state.inventoryBags?.[bag]?.hidden === true;
+        const header = bag ? `
+            <div class="cs-item-bag-header">
+                <span class="cs-item-bag-name">${renderRichText(bag)}</span>
+                <span class="cs-item-bag-badge" title="${csH("Hidden from the AI")}">${hidden ? "🚫 " + csH("hidden from AI") : "👁 " + csH("visible to AI")}</span>
+            </div>` : "";
+
+        const body = items.map(item => {
+            const equipBadge = item.equippable
+                ? `<span class="${item.equipped ? "cs-equipped-check" : "cs-equipped-cross"}" title="${item.equipped ? csH("Equipped") : csH("Not equipped")}">${item.equipped ? "✓" : "✕"}</span>`
+                : "";
 
         const effectTags = Array.isArray(item.effects) && item.effects.length
             ? item.effects.map(effect => {
@@ -23304,20 +23470,28 @@ function renderInventoryView(state) {
             }).join("")
             : "";
 
-        return `
-            <div class="cs-item-card">
-                <div class="cs-item-main">
-                    <div class="cs-item-name">${renderRichText(item.name || "")}</div>
-                    <div class="cs-item-description">${renderRichText(item.description || "")}</div>
-                    ${effectTags ? `<div class="cs-item-effects">${effectTags}</div>` : ""}
-                </div>
+            const lockTag = item.aiCanEquip === false || item.aiCanUnequip === false
+                ? `<span class="cs-item-effect-tag" title="${csH("AI equip permissions (user-set)")}${item.aiCanEquip === false ? " · " + csH("AI cannot equip") : ""}${item.aiCanUnequip === false ? " · " + csH("AI cannot unequip") : ""}">🔒</span>`
+                : "";
 
-                <div class="cs-item-right">
-                    <div class="cs-item-quantity">x${escapeHtml(item.quantity ?? 1)}</div>
-                    ${equipBadge}
+            return `
+                <div class="cs-item-card">
+                    <div class="cs-item-main">
+                        <div class="cs-item-name">${renderRichText(item.name || "")}</div>
+                        <div class="cs-item-description">${renderRichText(item.description || "")}</div>
+                        ${effectTags ? `<div class="cs-item-effects">${effectTags}</div>` : ""}
+                    </div>
+
+                    <div class="cs-item-right">
+                        <div class="cs-item-quantity">x${escapeHtml(item.quantity ?? 1)}</div>
+                        ${equipBadge}
+                        ${lockTag}
+                    </div>
                 </div>
-            </div>
-        `;
+            `;
+        }).join("");
+
+        return header + body;
     }).join("");
 }
 
@@ -23373,7 +23547,34 @@ function renderInventoryEditor(state) {
                         />
                         <span>${csH("Equipped")}</span>
                     </label>
+
+                    <label class="cs-equipped-row" title="${csH("May the AI equip this item by itself?")}">
+                        <input
+                            class="cs-edit-item-ai-equip"
+                            type="checkbox"
+                            ${item.aiCanEquip === false ? "" : "checked"}
+                        />
+                        <span>${csH("AI can equip")}</span>
+                    </label>
+
+                    <label class="cs-equipped-row" title="${csH("May the AI unequip this item by itself?")}">
+                        <input
+                            class="cs-edit-item-ai-unequip"
+                            type="checkbox"
+                            ${item.aiCanUnequip === false ? "" : "checked"}
+                        />
+                        <span>${csH("AI can unequip")}</span>
+                    </label>
                 </div>
+
+                <input
+                    class="text_pole cs-edit-item-bag"
+                    type="text"
+                    value="${escapeHtml(item.bag || "")}"
+                    placeholder="${csH("Inventory section (empty = main)")}"
+                    title="${csH("Item's inventory section — use the Bags button to manage sections and visibility")}"
+                    list="cs-bag-name-list"
+                />
 
                 <div class="cs-item-effects-host">${renderItemEffectsEditorHtml(item.effects, statNames)}</div>
             </div>
@@ -23411,8 +23612,11 @@ function renderInventoryEditor(state) {
         </div>
     `).join("");
 
+    const bagNames = [...new Set(inventory.map(item => String(item?.bag || "").trim()).filter(Boolean))];
+
     return `
         <div id="cs-edit-inventory">
+            <datalist id="cs-bag-name-list">${bagNames.map(name => `<option value="${escapeHtml(name)}"></option>`).join("")}</datalist>
             ${rows}
         </div>
 
@@ -23423,6 +23627,14 @@ function renderInventoryEditor(state) {
                 type="button"
             >
                 + ${csH("Add Item")}
+            </button>
+            <button
+                id="cs-bags-btn"
+                class="cs-add-block-btn"
+                type="button"
+                title="${csH("Manage inventory sections and their visibility to the AI")}"
+            >
+                🎒 ${csH("Bags")}
             </button>
             <button
                 id="cs-dict-items"
@@ -23442,6 +23654,136 @@ function renderInventoryEditor(state) {
             </button>
         </div>
     `;
+}
+
+
+/* Inventory sections ("bags") manager: rename, hide from the AI, delete.
+   Works on the editor's DOM (bag inputs) + the edit state's inventoryBags
+   meta so a normal editor Save persists everything. */
+function openBagsModal(overlay) {
+    document.getElementById("cs-bags-modal-overlay")?.remove();
+
+    const editState = overlay?._editState;
+    if (!editState || typeof editState !== "object") return;
+
+    if (!editState.inventoryBags || typeof editState.inventoryBags !== "object") {
+        editState.inventoryBags = {};
+    }
+
+    const rowBagValues = () => [...overlay.querySelectorAll(".cs-edit-item-bag")]
+        .map(input => input.value.trim())
+        .filter(Boolean);
+
+    const bagNames = () => [...new Set([
+        ...Object.keys(editState.inventoryBags),
+        ...rowBagValues()
+    ])];
+
+    const modal = document.createElement("div");
+    modal.id = "cs-bags-modal-overlay";
+
+    const renderRows = () => {
+        const names = bagNames();
+
+        return names.length ? names.map(name => `
+            <div class="cs-choice-row cs-bag-row" data-bag="${escapeHtml(name)}">
+                <input class="text_pole cs-bag-name" type="text" value="${escapeHtml(name)}" placeholder="${csH("Section name")}" />
+                <label class="cs-equipped-row" title="${csH("A hidden section is invisible to the AI: its items never enter prompts and AI updates targeting them are rejected")}">
+                    <input class="cs-bag-hidden" type="checkbox" ${editState.inventoryBags[name]?.hidden === true ? "checked" : ""} />
+                    <span>${csH("Hidden from AI")}</span>
+                </label>
+                <button class="menu_button cs-bag-delete" type="button" title="${csH("Delete this section — its items move to the main inventory")}">🗑</button>
+            </div>
+        `).join("") : `<div class="cs-effect-no-stats-hint">${csH("No sections yet — type a section name on an item row to create one.")}</div>`;
+    };
+
+    modal.innerHTML = `
+        <div class="cs-add-stat-modal" style="width:min(560px,94vw);">
+            <div class="cs-add-stat-header">
+                <div>
+                    <div class="cs-add-stat-title">🎒 ${csH("Inventory sections")}</div>
+                    <div class="cs-add-stat-subtitle">${csH("Split the inventory into sections (e.g. a stash). A hidden section is invisible to the AI.")}</div>
+                </div>
+                <div class="cs-dict-header-actions">
+                    <button class="cs-icon-btn cs-close-icon" type="button">×</button>
+                </div>
+            </div>
+            <div class="cs-add-stat-content">
+                <div id="cs-bags-rows">${renderRows()}</div>
+            </div>
+            <div class="cs-add-stat-footer">
+                <button class="cs-chip cs-chip-soft" type="button" data-action="add">${csH("＋ Section")}</button>
+                <button class="cs-chip cs-chip-accent" type="button" data-action="done">💾 ${csH("Done")}</button>
+            </div>
+        </div>
+    `;
+
+    document.body.appendChild(modal);
+
+    const rowsContainer = modal.querySelector("#cs-bags-rows");
+
+    const rerender = () => {
+        rowsContainer.innerHTML = renderRows();
+    };
+
+    modal.addEventListener("click", async event => {
+        if (event.target === modal) return modal.remove();
+
+        const action = event.target.closest?.("[data-action]")?.dataset.action;
+        if (action === "done") return modal.remove();
+
+        if (action === "add") {
+            const name = csT("Section") + " " + (bagNames().length + 1);
+            editState.inventoryBags[name] = { hidden: false };
+            rerender();
+            rowsContainer.lastElementChild?.querySelector(".cs-bag-name")?.focus();
+            return;
+        }
+
+        const deleteButton = event.target.closest?.(".cs-bag-delete");
+        if (deleteButton) {
+            const row = deleteButton.closest(".cs-bag-row");
+            const name = row?.dataset.bag || "";
+            if (name && await csConfirm(csT("Delete \"{name}\"? Its items move to the main inventory.", { name }))) {
+                delete editState.inventoryBags[name];
+                overlay.querySelectorAll(".cs-edit-item-bag").forEach(input => {
+                    if (input.value.trim() === name) input.value = "";
+                });
+                rerender();
+            }
+            return;
+        }
+    });
+
+    rowsContainer.addEventListener("change", event => {
+        const row = event.target.closest?.(".cs-bag-row");
+        if (!row) return;
+        const name = row.dataset.bag;
+
+        if (event.target.classList.contains("cs-bag-hidden")) {
+            if (!editState.inventoryBags[name]) editState.inventoryBags[name] = { hidden: false };
+            editState.inventoryBags[name].hidden = event.target.checked;
+        }
+    });
+
+    rowsContainer.addEventListener("input", event => {
+        if (!event.target.classList.contains("cs-bag-name")) return;
+        const row = event.target.closest(".cs-bag-row");
+        const oldName = row?.dataset.bag;
+        const newName = event.target.value.trim();
+        if (!oldName || newName === oldName) return;
+
+        /* Rename the meta entry and every item row that used the old name. */
+        const meta = editState.inventoryBags[oldName] || { hidden: false };
+        delete editState.inventoryBags[oldName];
+        if (newName) editState.inventoryBags[newName] = meta;
+
+        overlay.querySelectorAll(".cs-edit-item-bag").forEach(input => {
+            if (input.value.trim() === oldName) input.value = newName;
+        });
+
+        row.dataset.bag = newName;
+    });
 }
 
 
@@ -23491,7 +23833,26 @@ function addInventoryEditorRow(overlay, anchorRow = null, position = null) {
                     <input class="cs-edit-item-equipped" type="checkbox" disabled />
                     <span>${csH("Equipped")}</span>
                 </label>
+
+                <label class="cs-equipped-row" title="${csH("May the AI equip this item by itself?")}">
+                    <input class="cs-edit-item-ai-equip" type="checkbox" checked />
+                    <span>${csH("AI can equip")}</span>
+                </label>
+
+                <label class="cs-equipped-row" title="${csH("May the AI unequip this item by itself?")}">
+                    <input class="cs-edit-item-ai-unequip" type="checkbox" checked />
+                    <span>${csH("AI can unequip")}</span>
+                </label>
             </div>
+
+            <input
+                class="text_pole cs-edit-item-bag"
+                type="text"
+                value=""
+                placeholder="${csH("Inventory section (empty = main)")}"
+                title="${csH("Item's inventory section — use the Bags button to manage sections and visibility")}"
+                list="cs-bag-name-list"
+            />
 
             <div class="cs-item-effects-host">${renderItemEffectsEditorHtml([], editorStatNames)}</div>
         </div>
@@ -26119,11 +26480,15 @@ function serializeStateForRead(state) {
         stats[name] = serializeStatForRead(state, stat);
     }
 
+    const visibleItemNames = new Set(getPromptVisibleInventory(state).map(item => item.name));
+
     return {
         stats,
         skills: state.skills || [],
-        inventory: state.inventory || [],
-        effects: state.effects || [],
+        inventory: getPromptVisibleInventory(state),
+        effects: (state.effects || []).filter(effect =>
+            !effect.itemName || visibleItemNames.has(effect.itemName)
+        ),
         custom: serializeCustomForRead(state.custom),
         customText: `<user rules, ${String(state.customText || "").length} chars \u2014 not shown; never modified by the AI>`
     };

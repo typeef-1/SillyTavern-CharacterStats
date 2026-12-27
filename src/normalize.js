@@ -77,18 +77,28 @@ export function normalizeInventoryItem(item) {
     const equippable = item.equippable === true ||
         (item.equippable === undefined && item.equipped === true);
 
-    return {
+    const normalized = {
         name,
         quantity,
         description: String(item.description ?? ""),
         equippable,
         equipped: equippable && Boolean(item.equipped),
+        /* Inventory section (bag) name; "" = the default inventory.
+           Sections themselves (incl. their hidden flag) live in
+           state.inventoryBags — user-owned, never set by the AI. */
+        bag: typeof item.bag === "string" && item.bag.trim() ? item.bag.trim() : "",
+        /* AI equip permissions (user-owned): may the model equip /
+           unequip this item by itself? Manual UI edits always allowed. */
+        aiCanEquip: item.aiCanEquip !== false,
+        aiCanUnequip: item.aiCanUnequip !== false,
         /* Raw effect definitions; normalized at read time so a nameless
            entry can fall back to the item name. */
         effects: Array.isArray(item.effects)
             ? item.effects.filter(effect => effect && typeof effect === "object")
             : []
     };
+
+    return normalized;
 }
 
 export function normalizeInventory(inventory) {
@@ -113,6 +123,10 @@ export function normalizeInventory(inventory) {
 
             result[index].equippable =
                 result[index].equippable || normalized.equippable;
+
+            if (normalized.bag) {
+                result[index].bag = normalized.bag;
+            }
 
             if (result[index].equippable && normalized.equipped) {
                 result[index].equipped = true;

@@ -1038,6 +1038,42 @@
 .cs-item-effects-editor .cs-item-effect-add-stat { border: 1px solid var(--cs-border); }
 .cs-effect-restore-group .cs-equipped-row { font-size: 12px; }
 
+/* ---- inventory sections ("bags") ---- */
+#cs-bags-modal-overlay {
+    position: fixed;
+    inset: 0;
+    height: 100vh;
+    height: 100dvh;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+    background: rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(7px);
+}
+.cs-bag-row { gap: 10px; margin-bottom: 8px; }
+.cs-bag-row .cs-bag-name { flex: 1; min-width: 0; }
+.cs-bag-row .cs-bag-delete { width: 34px; min-width: 34px; }
+.cs-item-bag-header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 12px 0 6px;
+    padding-bottom: 4px;
+    border-bottom: 1px dashed var(--cs-border);
+    font-weight: 600;
+}
+.cs-item-bag-badge {
+    font-weight: 400;
+    font-size: 11px;
+    color: var(--cs-muted);
+    border: 1px solid var(--cs-border);
+    border-radius: 999px;
+    padding: 2px 8px;
+}
+.cs-edit-item-bag { width: 100%; box-sizing: border-box; }
+
 /* ---- chat event cards (inline state-change UI) ---- */
 .cs-event-card-message .mes_text {
     max-width: 100%;
