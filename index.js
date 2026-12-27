@@ -4875,6 +4875,75 @@ function dictionaryRemoveEntry(section, id) {
     return dictionaryWrite(store);
 }
 
+function dictionaryEntryCount() {
+    const store = dictionaryRead();
+    return Object.keys(DICTIONARY_SECTION_TITLES)
+        .reduce((total, section) => total + (store[section]?.length || 0), 0);
+}
+
+/* Full author dictionary snapshot for embedding into a preset schema. */
+function dictionarySnapshot() {
+    return structuredClone(dictionaryRead());
+}
+
+/*
+ * Merge a dictionary carried by a preset schema into the local library.
+ * Never deletes local entries: missing ones are added, and an incoming
+ * entry only overwrites a local one when it is newer (or the local copy
+ * has no timestamp). Returns how many entries changed.
+ */
+function dictionaryMergeFromSchema(incoming) {
+    if (!incoming || typeof incoming !== "object") return 0;
+
+    const store = dictionaryRead();
+    let changed = 0;
+
+    for (const section of Object.keys(DICTIONARY_SECTION_TITLES)) {
+        const list = Array.isArray(incoming[section]) ? incoming[section] : [];
+
+        for (const entry of list) {
+            if (!entry || typeof entry !== "object") continue;
+
+            const name = String(entry.name ?? "").trim();
+            if (!name) continue;
+
+            const data = entry.data && typeof entry.data === "object"
+                ? structuredClone(entry.data)
+                : {};
+            const incomingTs = Number(entry.ts) || 0;
+            const needle = name.toLowerCase();
+            const index = store[section].findIndex(item =>
+                String(item?.name ?? "").trim().toLowerCase() === needle
+            );
+
+            if (index >= 0) {
+                const localTs = Number(store[section][index]?.ts) || 0;
+
+                if (incomingTs > 0 && localTs >= incomingTs) continue;
+
+                store[section][index] = {
+                    id: store[section][index]?.id || (typeof entry.id === "string" && entry.id) || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                    ts: incomingTs || Date.now(),
+                    name,
+                    data
+                };
+            } else {
+                store[section].push({
+                    id: typeof entry.id === "string" && entry.id ? entry.id : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                    ts: incomingTs || Date.now(),
+                    name,
+                    data
+                });
+            }
+
+            changed++;
+        }
+    }
+
+    if (changed) dictionaryWrite(store);
+    return changed;
+}
+
 /*
  * Dictionary picker window. `apply(data, name)` receives a deep clone of
  * the stored entry; it may close the picker itself by removing
@@ -14534,6 +14603,37 @@ function presetIncludedEffectCount(preset) {
     return Array.isArray(schema.runtimeState?.effects) ? schema.runtimeState.effects.length : 0;
 }
 
+/* The preset-save checkbox decides whether the author dictionary rides
+   along in the schema (top-level `dictionary`, never inside the runtime
+   state or a card). Loading/pasting such a schema merges the entries
+   into the local dictionary; older presets have no flag and change
+   nothing. */
+function applyPresetDictionaryChoice(schema, includeDictionary) {
+    if (!schema || typeof schema !== "object") return schema;
+
+    const include = Boolean(includeDictionary);
+    schema.includeDictionary = include;
+
+    if (include) {
+        schema.dictionary = dictionarySnapshot();
+    } else {
+        delete schema.dictionary;
+    }
+
+    return schema;
+}
+
+function presetIncludedDictionaryCount(preset) {
+    const schema = preset?.schema;
+    if (schema?.includeDictionary !== true) return 0;
+
+    const dictionary = schema.dictionary;
+    if (!dictionary || typeof dictionary !== "object") return 0;
+
+    return Object.keys(DICTIONARY_SECTION_TITLES)
+        .reduce((total, section) => total + (Array.isArray(dictionary[section]) ? dictionary[section].length : 0), 0);
+}
+
 /*
  * Convert a flat stat schema (an array of { name, base, ... } entries, or
  * any other flat imported state) into the canonical Character Stats layout:
@@ -14705,6 +14805,10 @@ function parseCharacterSchema(text) {
             startingState,
             runtimeState,
             includeEffects: parsed.includeEffects === true,
+            includeDictionary: parsed.includeDictionary === true,
+            dictionary: parsed.dictionary && typeof parsed.dictionary === "object" && !Array.isArray(parsed.dictionary)
+                ? structuredClone(parsed.dictionary)
+                : null,
             typedStats: computeTypedStatMap(parsed.startingState?.stats ?? parsed.runtimeState?.stats)
         };
     }
@@ -14734,6 +14838,8 @@ function parseCharacterSchema(text) {
             startingState,
             runtimeState: imported,
             includeEffects: false,
+            includeDictionary: false,
+            dictionary: null,
             typedStats: computeTypedStatMap(parsed.stats)
         };
     }
@@ -15208,12 +15314,23 @@ async function pasteCharacterSchema(character, mode = "replace", sourceText = nu
     const text = typeof sourceText === "string" ? sourceText : await navigator.clipboard.readText();
     const schema = parseCharacterSchema(text);
 
+    /* A schema saved from a preset may carry the author dictionary.
+       Merge it into the local library; it never enters the runtime
+       state, the card or any prompt. */
+    const importedDictionary = schema.includeDictionary === true && schema.dictionary
+        ? dictionaryMergeFromSchema(schema.dictionary)
+        : 0;
+
     /* Safety net (v2.0.23): a wrong paste is one click — the snapshot
        makes it one more click to undo via the Snapshots UI. */
     if (safetySnapshot) takeSafetySnapshot(context, "paste schema (" + mode + ") -> " + (character?.name || "?"));
 
     if (mode === "overlay" || mode === "merge") {
-        return pasteOverlaySchemaValues(character, schema, mode === "merge");
+        const merged = await pasteOverlaySchemaValues(character, schema, mode === "merge");
+        if (importedDictionary > 0) {
+            csToast.info(csT("Dictionary imported: {n} entries.", { n: importedDictionary }));
+        }
+        return merged;
     }
 
     const sourceTypedMap = schema.typedStats && typeof schema.typedStats === "object"
@@ -15382,6 +15499,9 @@ async function pasteCharacterSchema(character, mode = "replace", sourceText = nu
     console.log(`[Character State] Paste summary: ${summary}`);
     if (report.skipped > 0) {
         csToast.warning(csT("Paste done, but {n} stat(s) were skipped (definition kept, value not applied). See console.", { n: report.skipped }));
+    }
+    if (importedDictionary > 0) {
+        csToast.info(csT("Dictionary imported: {n} entries.", { n: importedDictionary }));
     }
 
     return runtimeState;
@@ -16314,6 +16434,10 @@ function presetRowsHtml(presets) {
         const effectLabel = effectCount
             ? ` · ${csH(effectCount === 1 ? "{n} effect" : "{n} effects", { n: effectCount })}`
             : "";
+        const dictionaryCount = presetIncludedDictionaryCount(preset);
+        const dictionaryLabel = dictionaryCount
+            ? ` · ${csH("dictionary: {n}", { n: dictionaryCount })}`
+            : "";
         const time = formatAuditTime(preset.ts);
 
         return `
@@ -16321,7 +16445,7 @@ function presetRowsHtml(presets) {
                 <span class="cs-log-main">
                     ${preset.pinned ? `<span title="${csH("Pinned to top")}">📌</span> ` : ""}
                     <b>${escapeHtml(preset.name || csT("Unnamed"))}</b>
-                    <span style="color:#8e93b9;"> · ${csH("{n} stats", { n: statCount })}${effectLabel} · ${csH("saved {time}", { time })}</span>
+                    <span style="color:#8e93b9;"> · ${csH("{n} stats", { n: statCount })}${effectLabel}${dictionaryLabel} · ${csH("saved {time}", { time })}</span>
                 </span>
                 <button class="cs-chip${preset.pinned ? " cs-chip-accent" : " cs-chip-soft"}" type="button" data-preset-pin="${escapeHtml(preset.id)}" title="${preset.pinned ? csH("Unpin (back to time order)") : csH("Pin this preset to the top")}">📌</button>
                 <button class="cs-chip" type="button" data-preset-load="${escapeHtml(preset.id)}">${csH("Load")}</button>
@@ -17144,6 +17268,7 @@ async function openPresetManager(character) {
     overlay.className = "cs-log-overlay";
 
     const activeEffectCount = getPresetSourceEffects(character, context).length;
+    const dictionaryCount = dictionaryEntryCount();
 
     overlay.innerHTML = `
         <div class="cs-log-window">
@@ -17155,6 +17280,10 @@ async function openPresetManager(character) {
                     <label class="cs-preset-effects-toggle" title="${csH("Save active effects into the preset. Loading it with Replace restores them.")}">
                         <input id="cs-preset-include-effects" type="checkbox" checked />
                         <span>${csH("Include effects")} (${activeEffectCount})</span>
+                    </label>
+                    <label class="cs-preset-effects-toggle cs-preset-dict-toggle" title="${csH("Save your dictionary into the preset. Loading or pasting it merges the entries into the local dictionary.")}">
+                        <input id="cs-preset-include-dictionary" type="checkbox" checked />
+                        <span>${csH("Include dictionary")} (${dictionaryCount})</span>
                     </label>
                     <button class="cs-chip cs-chip-accent" id="cs-preset-save-btn" type="button">💾 ${csH("Save current state")}</button>
                     <button class="cs-chip" id="cs-preset-close-btn" type="button">${csH("Close")}</button>
@@ -17240,6 +17369,11 @@ async function openPresetManager(character) {
             schema,
             Boolean(overlay.querySelector("#cs-preset-include-effects")?.checked),
             context
+        );
+
+        applyPresetDictionaryChoice(
+            schema,
+            Boolean(overlay.querySelector("#cs-preset-include-dictionary")?.checked)
         );
 
         const statCount = Object.keys(schema.startingState.stats || {}).length;
@@ -23278,7 +23412,8 @@ const CS_CONFIG_STORAGE_KEYS = {
     settings: SETTINGS_STORAGE_KEY,
     presets: PRESET_STORAGE_KEY,
     components: COMPONENTS_STORAGE_KEY,
-    userTemplate: USER_TEMPLATE_STORAGE_KEY
+    userTemplate: USER_TEMPLATE_STORAGE_KEY,
+    dictionary: DICTIONARY_STORAGE_KEY
 };
 
 function buildConfigExport() {
@@ -23317,7 +23452,8 @@ async function importConfigFromText(text) {
         settings: value => Boolean(value) && typeof value === "object" && !Array.isArray(value),
         presets: value => Array.isArray(value),
         components: value => Array.isArray(value),
-        userTemplate: value => Boolean(value) && typeof value === "object" && !Array.isArray(value)
+        userTemplate: value => Boolean(value) && typeof value === "object" && !Array.isArray(value),
+        dictionary: value => Boolean(value) && typeof value === "object" && !Array.isArray(value)
     };
     const present = Object.keys(CS_CONFIG_STORAGE_KEYS).filter(section =>
         parsed[section] !== null && parsed[section] !== undefined && shapeOk[section](parsed[section]));
@@ -23329,7 +23465,7 @@ async function importConfigFromText(text) {
     const presetCount = Array.isArray(parsed.presets) ? parsed.presets.length : 0;
     const componentCount = Array.isArray(parsed.components) ? parsed.components.length : 0;
 
-    if (!await csConfirm(csT("Import this configuration?\n\nSections: {sections}\nPresets: {presets} · Components: {components}\n\nThe current settings / presets / components / user template of this browser are REPLACED by the file (chat data is not touched).", {
+    if (!await csConfirm(csT("Import this configuration?\n\nSections: {sections}\nPresets: {presets} · Components: {components}\n\nThe current settings / presets / components / user template / dictionary of this browser are REPLACED by the file (chat data is not touched).", {
         sections: present.join(", ") || "—",
         presets: presetCount,
         components: componentCount

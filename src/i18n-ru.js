@@ -101,8 +101,8 @@ export const CS_RU = {
     "Import": "Импортировать",
     "Configuration imported.": "Конфигурация импортирована.",
     "This file is not a Character State configuration export.": "Этот файл не является экспортом конфигурации Character State.",
-    "Import this configuration?\n\nSections: {sections}\nPresets: {presets} · Components: {components}\n\nThe current settings / presets / components / user template of this browser are REPLACED by the file (chat data is not touched).":
-        "Импортировать эту конфигурацию?\n\nРазделы: {sections}\nПресеты: {presets} · Компоненты: {components}\n\nТекущие настройки / пресеты / компоненты / шаблон пользователя в этом браузере будут ЗАМЕНЕНЫ содержимым файла (данные чатов не затрагиваются).",
+    "Import this configuration?\n\nSections: {sections}\nPresets: {presets} · Components: {components}\n\nThe current settings / presets / components / user template / dictionary of this browser are REPLACED by the file (chat data is not touched).":
+        "Импортировать эту конфигурацию?\n\nРазделы: {sections}\nПресеты: {presets} · Компоненты: {components}\n\nТекущие настройки / пресеты / компоненты / шаблон пользователя / словарь в этом браузере будут ЗАМЕНЕНЫ содержимым файла (данные чатов не затрагиваются).",
     "Pin": "Закрепить",
     "Unpin": "Открепить",
     "Set…": "Задать…",
@@ -1016,4 +1016,9 @@ export const CS_RU = {
     "Save this item to the dictionary": "Сохранить этот предмет в словарь",
     "Search the dictionary and add a skill": "Найти в словаре и добавить навык",
     "Search the dictionary and add an item": "Найти в словаре и добавить предмет",
+    "Include dictionary": "Включить словарь",
+    "dictionary: {n}": "словарь: {n}",
+    "Dictionary imported: {n} entries.": "Словарь импортирован: записей — {n}.",
+    "Save your dictionary into the preset. Loading or pasting it merges the entries into the local dictionary.":
+        "Сохранить словарь в пресет. При загрузке или вставке пресета записи добавятся в локальный словарь.",
 };
