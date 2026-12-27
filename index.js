@@ -5748,7 +5748,14 @@ function renderActiveEffectsLines(state, context = SillyTavern.getContext(), { p
         ];
 
         if (effect.application === "once" && !effect.repeating) {
+            /* "already applied" keeps the model from re-sending the delta
+               as a manual stat update. */
+            parts.push("already applied to the stat values");
             parts.push(effect.restoreOnRemove === false ? "not restored on removal" : "restores on removal");
+        }
+
+        if (effect.repeating) {
+            parts.push(`repeats automatically ${effect.repeating === "minutes" ? "every game minute" : "every turn"} while the item is equipped — already included in the stat values`);
         }
 
         if (Array.isArray(effect.tags) && effect.tags.length) {
@@ -11971,8 +11978,9 @@ function renderGroupMemberSummaryLine(member, state, status = "active") {
     }
 
     const skillCount = Array.isArray(state?.skills) ? state.skills.length : 0;
-    const itemCount = Array.isArray(state?.inventory) ? state.inventory.length : 0;
-    const effectCount = Array.isArray(state?.effects) ? state.effects.length : 0;
+    /* Summary counts stay model-facing: hidden-bag items never counted. */
+    const itemCount = getPromptVisibleInventory(state).length;
+    const effectCount = getPromptVisibleActiveEffects(state).length;
 
     const statusTag = status && status !== "active" ? ` (status: ${status})` : "";
 
@@ -12298,14 +12306,19 @@ function renderCharacterStateBlock(character, state, isCurrentCharacter, skipSta
             '<STATE_UPDATE>{"character":"Bruno","effects":{"add":[{"name":"Bound","source":"condition","unit":"minutes","duration":30,"description":"Tied up with vines."}],"remove":["Bleeding"]}}</STATE_UPDATE>',
             'ONE-TIME effects ("application":"once") apply their stat deltas ONCE immediately (a thorn in the finger removes 5 HP once) instead of being a live modifier; "restoreOnRemove":true (default) gives the change back when the effect is removed or expires, false keeps it:',
             '<STATE_UPDATE>{"character":"Bruno","effects":{"add":[{"name":"Thorn in finger","source":"debuff","stats":{"HP":-5},"application":"once","restoreOnRemove":true}]}}</STATE_UPDATE>',
+            "ONE-TIME RULES: a one-time effect ALREADY applied its stat change — never ALSO send a manual stat delta for the same change, and never re-add the effect to \"apply it again\". Removing (or letting expire) a one-time effect marked \"restores on removal\" AUTOMATICALLY gives the stat back — never send ANOTHER stat delta for that restoration.",
+            "Effects shown as 'equipped' / remaining 'every turn' / 'every minute' with source [item] come from EQUIPPED ITEMS and run automatically (per-item modes: passive = constant while equipped, once = one-time on equip, turn/minute = repeating). Never re-declare such an effect in \"effects.add\" and never re-send its stat deltas: the item fires them on its own. Removing such an effect = unequipping the item.",
             "",
             "INVENTORY EXAMPLES:",
             '<STATE_UPDATE>{"character":"Bruno","inventory":{"add":[{"name":"Potion","quantity":1,"description":"Healing potion.","equippable":false,"equipped":false}]}}</STATE_UPDATE>',
             '<STATE_UPDATE>{"character":"Bruno","inventory":{"update":[{"name":"Potion","quantity":2}]}}</STATE_UPDATE>',
             '<STATE_UPDATE>{"character":"Bruno","inventory":{"add":[{"name":"Leather Jacket","quantity":1,"description":"Warm, worn at the elbows.","equippable":true,"equipped":true}],"update":[{"name":"Iron Sword","equipped":false}]}}</STATE_UPDATE>',
+            'An item you add may carry its own "effects" (each: {"name", "stats": {Stat: delta}, "mode": "passive|once|turn|minute"}); they fire automatically per their mode when the item is equipped:',
+            '<STATE_UPDATE>{"character":"Bruno","inventory":{"add":[{"name":"Cursed Sword","quantity":1,"equippable":true,"effects":[{"name":"Curse","stats":{"HP":-5},"mode":"once"}]}]}}</STATE_UPDATE>',
             '<STATE_UPDATE>{"character":"Bruno","inventory":{"remove":[{"name":"Potion","quantity":2}]}}</STATE_UPDATE>',
             '<STATE_UPDATE>{"character":"Bruno","inventory":{"remove":["Potion"]}}</STATE_UPDATE>',
             "Only items listed in the INVENTORY section exist for you: a rejected equip/unequip or 'not found' answer means the user locked the item or keeps it in a private storage — never retry, never invent such items.",
+            "The optional \"bag=<section>\" label on an item line is the item's inventory section (e.g. a stash): sections are USER-managed — never set, move or invent them, and updating an item never changes its section.",
             "",
             "Only one <STATE_UPDATE> block per response.",
             'Each state above belongs ONLY to the character named in its "character" field.',
@@ -20589,7 +20602,9 @@ globalThis.__csFeaturesForTests = {
     getLiveStateForEntity: character => getLiveStateForEntity(character),
     runEffectExpiry: (context, messageIndex, opts) => runEffectExpiry(context, messageIndex, opts),
     getPromptVisibleInventory: state => getPromptVisibleInventory(state),
-    getPromptVisibleActiveEffects: state => getPromptVisibleActiveEffects(state)
+    getPromptVisibleActiveEffects: state => getPromptVisibleActiveEffects(state),
+    composeCharacterStatePrompts: (context, character, state, groupStates, toolCallingActive, chat) =>
+        composeCharacterStatePrompts(context, character, state, groupStates, toolCallingActive, chat)
 };
 
 /* Delegated quick-edit / pin handling for a view-mode sheet. */
