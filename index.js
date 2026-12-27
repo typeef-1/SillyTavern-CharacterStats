@@ -14147,6 +14147,35 @@ function buildCharacterSchema(character, runtimeState) {
     };
 }
 
+/* Only effects that are still active right now may be captured by a
+   preset: permanent ones and timed ones whose remaining duration/clock
+   deadline has not run out. Expired leftovers can linger in state until
+   the next expiry pass, so filter them explicitly at save time. */
+function isEffectActiveNow(effect, clock = null) {
+    if (!effect || typeof effect !== "object") return false;
+    if (effect.duration === null) return true;
+    if (!(Number(effect.duration) > 0)) return false;
+
+    if (effect.unit === "minutes" && clock
+        && Number.isFinite(Number(effect.expiresAt))
+        && clock.minutes >= Number(effect.expiresAt)) {
+        return false;
+    }
+
+    return true;
+}
+
+/* Live effects stored on the entity's current chat runtime (not a stale
+   opening-time snapshot, not another entity, and never item-derived
+   effects — those come back with the equipped inventory). */
+function getPresetSourceEffects(character, context = SillyTavern.getContext()) {
+    const state = getLiveStateForEntity(character);
+    const clock = getGameTime(context);
+    const normalized = normalizeEffects(structuredClone(Array.isArray(state?.effects) ? state.effects : []));
+
+    return normalized.filter(effect => isEffectActiveNow(effect, clock));
+}
+
 /* Effects saved in a preset are stored as relative durations (no chat
    timestamps): a minute-based effect keeps how much time was left, and
    loading the preset anchors it to the target chat's current clock. */
@@ -14154,18 +14183,20 @@ function prepareSchemaEffectsForPreset(effects, context = SillyTavern.getContext
     const clock = getGameTime(context);
     const normalized = normalizeEffects(structuredClone(Array.isArray(effects) ? effects : []));
 
-    return normalized.map(effect => {
-        const copy = structuredClone(effect);
+    return normalized
+        .filter(effect => isEffectActiveNow(effect, clock))
+        .map(effect => {
+            const copy = structuredClone(effect);
 
-        if (copy.duration !== null && copy.unit === "minutes"
-            && clock && Number.isFinite(copy.expiresAt)) {
-            copy.duration = Math.max(0, Math.round(copy.expiresAt - clock.minutes));
-        }
+            if (copy.duration !== null && copy.unit === "minutes"
+                && clock && Number.isFinite(copy.expiresAt)) {
+                copy.duration = Math.max(0, Math.round(copy.expiresAt - clock.minutes));
+            }
 
-        delete copy.startedAt;
-        delete copy.expiresAt;
-        return copy;
-    });
+            delete copy.startedAt;
+            delete copy.expiresAt;
+            return copy;
+        });
 }
 
 function anchorRestoredEffects(effects, context = SillyTavern.getContext()) {
@@ -16836,8 +16867,7 @@ async function openPresetManager(character) {
     overlay.id = "cs-presets-overlay";
     overlay.className = "cs-log-overlay";
 
-    const currentEffects = getCharacterState(character)?.effects;
-    const activeEffectCount = Array.isArray(currentEffects) ? currentEffects.length : 0;
+    const activeEffectCount = getPresetSourceEffects(character, context).length;
 
     overlay.innerHTML = `
         <div class="cs-log-window">
@@ -16921,9 +16951,7 @@ async function openPresetManager(character) {
             return;
         }
 
-        await ensureCharacterState(character, false);
-
-        const state = getCharacterState(character);
+        const state = await ensureCharacterState(character, false);
         const schema = buildCharacterSchema(character, state);
 
         if (isUser) {
