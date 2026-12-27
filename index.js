@@ -4763,9 +4763,11 @@ async function removeEffectManually(character, effectId) {
    definitions, skills, items and effects. Editors offer a
    📚 search: picking an entry fills the form (or adds a
    row), and the 📖 button in an editor saves the current
-   entry back into the library. Nothing here ever reaches
-   the AI — the dictionary is never serialized into a
-   prompt, a schema or a preset.
+   entry back into the library. The dictionary is stored
+   server-side in extension settings (plus a localStorage
+   cache) and is never sent to the AI: it never enters the
+   chat runtime state, prompts or the Character Card. Only
+   a preset saved with "Include dictionary" carries a copy.
 ========================================================= */
 
 const DICTIONARY_STORAGE_KEY = "character-state:dictionary:v1";
@@ -4777,31 +4779,106 @@ const DICTIONARY_SECTION_TITLES = {
     effects: "Dictionary — Effects"
 };
 
-function dictionaryRead() {
+/* The dictionary is persisted in TWO places: SillyTavern's server-side
+   extension settings (survives clearing the browser cache and follows the
+   user to another device/browser) and localStorage as an instant cache /
+   fallback. On first access the two copies are merged by name/newest. */
+const DICTIONARY_SETTINGS_KEY = "character_state_dictionary";
+
+let dictionaryHydrated = false;
+let dictionaryCache = null;
+
+function dictionaryNormalize(parsed) {
+    const store = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? structuredClone(parsed)
+        : {};
+
+    for (const section of Object.keys(DICTIONARY_SECTION_TITLES)) {
+        if (!Array.isArray(store[section])) store[section] = [];
+    }
+
+    return store;
+}
+
+function dictionaryReadLocal() {
     try {
         const raw = globalThis.localStorage?.getItem(DICTIONARY_STORAGE_KEY);
-        const parsed = raw ? JSON.parse(raw) : null;
-        const store = parsed && typeof parsed === "object" && !Array.isArray(parsed)
-            ? parsed
-            : {};
-
-        for (const section of Object.keys(DICTIONARY_SECTION_TITLES)) {
-            if (!Array.isArray(store[section])) store[section] = [];
-        }
-
-        return store;
+        return dictionaryNormalize(raw ? JSON.parse(raw) : null);
     } catch {
-        return { stats: [], skills: [], inventory: [], effects: [] };
+        return dictionaryNormalize(null);
     }
 }
 
-function dictionaryWrite(store) {
+function dictionaryWriteLocal(store) {
     try {
         globalThis.localStorage?.setItem(DICTIONARY_STORAGE_KEY, JSON.stringify(store));
         return true;
     } catch {
         return false;
     }
+}
+
+function dictionaryServerRaw() {
+    try {
+        const settings = SillyTavern.getContext()?.extensionSettings;
+        const value = settings?.[DICTIONARY_SETTINGS_KEY];
+        return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+    } catch {
+        return null;
+    }
+}
+
+function dictionaryPushServer(store) {
+    try {
+        const context = SillyTavern.getContext();
+        if (!context?.extensionSettings) return false;
+        context.extensionSettings[DICTIONARY_SETTINGS_KEY] = structuredClone(store);
+        context.saveSettingsDebounced?.();
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function dictionaryCountOf(store) {
+    return Object.keys(DICTIONARY_SECTION_TITLES)
+        .reduce((total, section) => total + (Array.isArray(store?.[section]) ? store[section].length : 0), 0);
+}
+
+function dictionaryHydrate() {
+    if (dictionaryHydrated) return;
+    dictionaryHydrated = true;
+
+    const local = dictionaryReadLocal();
+    const serverRaw = dictionaryServerRaw();
+
+    if (!serverRaw) {
+        /* First run of the server copy: keep whatever the browser cache
+           already had so clearing the cache never loses it. */
+        dictionaryCache = local;
+        if (dictionaryCountOf(local) > 0) dictionaryPushServer(local);
+        return;
+    }
+
+    const server = dictionaryNormalize(serverRaw);
+    const { store: merged } = dictionaryMergeStores(local, server);
+    dictionaryCache = merged;
+
+    if (JSON.stringify(merged) !== JSON.stringify(local)) dictionaryWriteLocal(merged);
+    if (JSON.stringify(merged) !== JSON.stringify(server)) dictionaryPushServer(merged);
+}
+
+function dictionaryRead() {
+    if (!dictionaryHydrated) dictionaryHydrate();
+    return structuredClone(dictionaryCache ?? dictionaryReadLocal());
+}
+
+function dictionaryWrite(store) {
+    const normalized = dictionaryNormalize(store);
+    dictionaryCache = normalized;
+    const localOk = dictionaryWriteLocal(normalized);
+    const serverOk = dictionaryPushServer(normalized);
+    return localOk || serverOk;
 }
 
 /* Searchable text of an entry: name + description + value-ish fields. */
@@ -4887,16 +4964,16 @@ function dictionarySnapshot() {
 }
 
 /*
- * Merge a dictionary carried by a preset schema into the local library.
- * Never deletes local entries: missing ones are added, and an incoming
- * entry only overwrites a local one when it is newer (or the local copy
- * has no timestamp). Returns how many entries changed.
+ * Merge `incoming` into `baseStore` without touching storage.
+ * Never deletes entries: missing ones are added, and an incoming entry
+ * only overwrites an existing one when it is newer (or the existing copy
+ * has no timestamp). Returns { store, changed }.
  */
-function dictionaryMergeFromSchema(incoming) {
-    if (!incoming || typeof incoming !== "object") return 0;
-
-    const store = dictionaryRead();
+function dictionaryMergeStores(baseStore, incoming) {
+    const store = dictionaryNormalize(baseStore);
     let changed = 0;
+
+    if (!incoming || typeof incoming !== "object") return { store, changed };
 
     for (const section of Object.keys(DICTIONARY_SECTION_TITLES)) {
         const list = Array.isArray(incoming[section]) ? incoming[section] : [];
@@ -4940,7 +5017,22 @@ function dictionaryMergeFromSchema(incoming) {
         }
     }
 
-    if (changed) dictionaryWrite(store);
+    return { store, changed };
+}
+
+/*
+ * Merge a dictionary carried by a preset schema into the library (and
+ * persist it to both stores). Returns how many entries changed.
+ */
+function dictionaryMergeFromSchema(incoming) {
+    if (!incoming || typeof incoming !== "object") return 0;
+
+    const current = dictionaryRead();
+    const { store, changed } = dictionaryMergeStores(current, incoming);
+
+    /* Always persist: even with nothing new to merge this repairs the
+       localStorage/server copies if one of them went missing. */
+    dictionaryWrite(store);
     return changed;
 }
 
@@ -23475,6 +23567,14 @@ async function importConfigFromText(text) {
         globalThis.localStorage?.setItem(CS_CONFIG_STORAGE_KEYS[section], JSON.stringify(parsed[section]));
     }
 
+    if (present.includes("dictionary")) {
+        /* Import replaces the dictionary, so the server copy follows too. */
+        dictionaryCache = dictionaryNormalize(parsed.dictionary);
+        dictionaryHydrated = true;
+        dictionaryWriteLocal(dictionaryCache);
+        dictionaryPushServer(dictionaryCache);
+    }
+
     csToast.success(csT("Configuration imported."));
     return true;
 }
@@ -26573,6 +26673,17 @@ setTimeout(async () => {
     await ensureAllGroupCharacterStates();
     createButton();
 }, 1000);
+
+/* Extension settings arrive from the server after this module loads:
+   re-hydrate the dictionary then so a cleared browser cache gets its
+   library back from the server copy. */
+if (event_types?.EXTENSION_SETTINGS_LOADED) {
+    eventSource.on(event_types.EXTENSION_SETTINGS_LOADED, () => {
+        dictionaryHydrated = false;
+        dictionaryCache = null;
+        dictionaryHydrate();
+    });
+}
 
 /* v3.5.0: write the Simple / Advanced default once, then mark <body> */
 ensureUiModeSetting();
