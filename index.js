@@ -13,7 +13,7 @@ import { isPlainJsonObject, diffJsonTree, applyJsonTreeOps } from "./src/json-tr
 import { inferStatType, normalizeBase, normalizeNumberOrNull, clampBaseToStatLimits, normalizeOptions, parseBooleanValue, normalizeInventoryItem, normalizeInventory, normalizeTriggers, normalizeStartingState } from "./src/normalize.js";
 import { customLeafText, flattenLeafMapInto, isDefaultCustomLeaf, collectCustomLeafPaths, flattenCustomLeafPaths, countCustomLeaves, deepMerge, unflattenCustomObject } from "./src/custom-data.js";
 import { stripJsonFences, repairTruncatedJson, scanEmbeddedJsonRoot } from "./src/json-repair.js";
-import { normalizeEffect, normalizeEffects, getActiveEffects, getEffectDeltaForStat, getEffectiveStatValue } from "./src/effects.js";
+import { normalizeEffect, normalizeEffects, getActiveEffects, getEffectDeltaForStat, getEffectiveStatValue, getItemEffectMode } from "./src/effects.js";
 import { evaluateTriggerCondition } from "./src/triggers.js";
 import { buildSheetStatsFromPayload } from "./src/sheet-create.js";
 
@@ -1319,6 +1319,12 @@ async function ensureCharacterState(character, allowCardDefaultRecovery = true) 
 
     const state = normalizeRuntimeState(states[key]);
 
+    /* A freshly seeded runtime with an equipped item carrying once /
+       repeating effects needs those effects materialized (and applied). */
+    if (syncItemEffects(state, context)) {
+        changed = true;
+    }
+
     if (changed) {
         await saveChatState(context);
     }
@@ -1595,7 +1601,9 @@ async function resetCharacterState(character) {
     const key = getCharacterKey(character);
     if (!key) return false;
 
-    context.chatMetadata.character_states[key] = cloneStartingStateForChat(character);
+    const resetState = cloneStartingStateForChat(character);
+    syncItemEffects(resetState, context);
+    context.chatMetadata.character_states[key] = resetState;
 
     /* cloneStartingStateForChat() already adopts the customText JSON
        template over the card object, so the runtime baseline matches the
@@ -4420,38 +4428,55 @@ function openClockEditor() {
    - condition  : an effect without stat deltas (pure narrative status).
 ========================================================= */
 
-function formatEffectRemaining(effect, context = SillyTavern.getContext()) {
+/* Shared remaining-time formatter for continuous and timed effects
+   (ui = true returns the translated twin shown on the sheet). */
+function renderEffectRemainingBase(effect, context, ui = false) {
     if (effect.duration === null) {
-        return effect.source === "item" ? "equipped" : "permanent";
+        return effect.source === "item"
+            ? (ui ? csT("equipped") : "equipped")
+            : (ui ? csT("permanent") : "permanent");
     }
 
     if (effect.unit === "minutes") {
         const clock = getGameTime(context);
         if (!clock) return `${effect.duration}m`;
         const left = Math.max(0, Number(effect.expiresAt ?? 0) - clock.minutes);
-        return `${formatGameTime(left)} left`;
+        return ui ? csT("{time} left", { time: formatGameTime(left) }) : `${formatGameTime(left)} left`;
+    }
+
+    if (ui) {
+        return effect.duration === 1
+            ? csT("{n} turn", { n: effect.duration })
+            : csT("{n} turns", { n: effect.duration });
     }
 
     return `${effect.duration} turn${effect.duration === 1 ? "" : "s"}`;
 }
 
+function formatEffectRemaining(effect, context = SillyTavern.getContext()) {
+    if (effect.application === "once") {
+        if (effect.repeating === "turns") return "every turn";
+        if (effect.repeating === "minutes") return "every minute";
+        if (effect.duration === null) return "one-time";
+        /* Timed one-time effect: applied once, lives out its clock, then
+           disappears (restoring per restoreOnRemove). */
+        return `one-time, ${renderEffectRemainingBase(effect, context)}`;
+    }
+
+    return renderEffectRemainingBase(effect, context);
+}
+
 /* UI twin of formatEffectRemaining (which also feeds the prompt and must
    stay English): same output in English, translated through csT. */
 function formatEffectRemainingUi(effect, context = SillyTavern.getContext()) {
-    if (effect.duration === null) {
-        return effect.source === "item" ? csT("equipped") : csT("permanent");
+    if (effect.application === "once") {
+        if (effect.repeating === "turns") return csT("every turn");
+        if (effect.repeating === "minutes") return csT("every minute");
+        if (effect.duration === null) return csT("one-time");
+        return `${csT("one-time")} · ${renderEffectRemainingBase(effect, context, true)}`;
     }
 
-    if (effect.unit === "minutes") {
-        const clock = getGameTime(context);
-        if (!clock) return `${effect.duration}m`;
-        const left = Math.max(0, Number(effect.expiresAt ?? 0) - clock.minutes);
-        return csT("{time} left", { time: formatGameTime(left) });
-    }
-
-    return effect.duration === 1
-        ? csT("{n} turn", { n: effect.duration })
-        : csT("{n} turns", { n: effect.duration });
+    return renderEffectRemainingBase(effect, context, true);
 }
 
 /* v3.1 C2: remember effects a NATIVE tool adds (or refreshes) during the
@@ -4460,6 +4485,57 @@ function addEffectToState(state, effect, context = SillyTavern.getContext()) {
     const added = addEffectToStateCore(state, effect, context);
     if (added?.id && activeMessageStateJournal?.tool) freshToolEffectIds.add(added.id);
     return added;
+}
+
+/* Apply one delta to a number stat's Base, clamped to its own limits.
+   Returns the change that actually happened (used for restore-on-remove). */
+function applyDeltaToStatBase(state, statName, rawDelta) {
+    const stat = state?.stats?.[statName];
+    if (!stat || stat.type !== "number") return 0;
+
+    const delta = Number(rawDelta);
+    if (!Number.isFinite(delta) || delta === 0) return 0;
+
+    const oldBase = Number(stat.base || 0);
+    const nextBase = clampBaseToStatLimits(stat, oldBase + delta);
+    stat.base = nextBase;
+    return nextBase - oldBase;
+}
+
+/* One-time effects (and every repeat of a per-turn / per-minute item effect)
+   write their deltas straight into Base once; `effect.applied` remembers the
+   real amounts so removal can restore them when restoreOnRemove is on. */
+function applyEffectDeltaOnce(state, effect) {
+    if (!effect || effect.application !== "once" || !effect.stats) return;
+
+    const stackCount = effect.stack?.mode === "add" && Number.isInteger(effect.stack.count)
+        ? Math.max(1, effect.stack.count)
+        : 1;
+
+    if (!effect.applied || typeof effect.applied !== "object") effect.applied = {};
+
+    for (const [statName, rawDelta] of Object.entries(effect.stats)) {
+        const actual = applyDeltaToStatBase(state, statName, Number(rawDelta) * stackCount);
+        if (actual !== 0) {
+            effect.applied[statName] = Number(effect.applied[statName] || 0) + actual;
+        }
+    }
+}
+
+function revertOnceEffect(state, effect, { force = false } = {}) {
+    if (!effect || effect.application !== "once") return;
+    if (effect.restoreOnRemove === false && !force) return;
+
+    const applied = effect.applied && typeof effect.applied === "object" ? effect.applied : null;
+    if (!applied) return;
+
+    for (const [statName, rawDelta] of Object.entries(applied)) {
+        const value = Number(rawDelta);
+        if (!Number.isFinite(value) || value === 0) continue;
+        applyDeltaToStatBase(state, statName, -value);
+    }
+
+    effect.applied = {};
 }
 
 function addEffectToStateCore(state, effect, context = SillyTavern.getContext()) {
@@ -4473,10 +4549,19 @@ function addEffectToStateCore(state, effect, context = SillyTavern.getContext())
     if (existingIndex >= 0) {
         const existing = state.effects[existingIndex];
 
+        /* Re-adding a one-time effect by name refreshes its definition but
+           must not apply its deltas a second time. */
+        if (existing.application === "once" && normalized.application === "once") {
+            const applied = structuredClone(existing.applied || {});
+            Object.assign(existing, normalized, { applied });
+            return existing;
+        }
+
         /* B3 stacking: "add" mode accumulates a count (capped at stack.max)
            so stat deltas apply per stack; "refresh" mode resets the timer.
            Without a stack config: same-name effect refreshes (old rule). */
-        if (normalized.stack?.mode === "add" || existing.stack?.mode === "add") {
+        if (normalized.application !== "once" && existing.application !== "once" &&
+            (normalized.stack?.mode === "add" || existing.stack?.mode === "add")) {
             const config = normalized.stack || existing.stack;
             const incomingCount = normalized.stack?.count ?? 1;
             const nextCount = Math.min(
@@ -4518,6 +4603,11 @@ function addEffectToStateCore(state, effect, context = SillyTavern.getContext())
             return existing;
         }
 
+        /* Replacing an existing one-time effect gives its applied deltas
+           back first (when restoreOnRemove allows), then the new definition
+           starts from a clean slate. */
+        if (existing.application === "once") revertOnceEffect(state, existing);
+
         state.effects[existingIndex] = normalized;
     } else {
         state.effects.push(normalized);
@@ -4536,6 +4626,8 @@ function addEffectToStateCore(state, effect, context = SillyTavern.getContext())
         }
     }
 
+    if (normalized.application === "once") applyEffectDeltaOnce(state, normalized);
+
     return normalized;
 }
 
@@ -4551,6 +4643,12 @@ function removeEffectFromState(state, target) {
     }
 
     const before = state.effects.length;
+
+    /* One-time effects optionally restore the stats they changed. */
+    for (const effect of state.effects) {
+        if (effect.id !== needle && effect.name !== needle) continue;
+        if (effect.application === "once") revertOnceEffect(state, effect);
+    }
 
     state.effects = state.effects.filter(effect =>
         effect.id !== needle && effect.name !== needle
@@ -4604,8 +4702,10 @@ const freshToolEffectIds = new Set();
 let clockTouchedThisRound = false;
 
 /* `turns: false` = minutes-only pass (re-check after the clock moved inside
-   the same message): turn effects are ticked exactly once per message. */
-function runEffectExpiry(context, messageIndex, { turns = true } = {}) {
+   the same message): turn effects are ticked exactly once per message.
+   `dirty` = optional { value } collector: set to true when a repeating
+   item effect changed a stat Base (the caller must save). */
+function runEffectExpiry(context, messageIndex, { turns = true, dirty = null } = {}) {
     const states = context?.chatMetadata?.character_states;
     if (!states || typeof states !== "object" || Array.isArray(states)) {
         return [];
@@ -4617,6 +4717,8 @@ function runEffectExpiry(context, messageIndex, { turns = true } = {}) {
     for (const [entityKey, rawState] of Object.entries(states)) {
         if (!rawState || typeof rawState !== "object") continue;
         if (!Array.isArray(rawState.effects) || !rawState.effects.length) continue;
+
+        let tickedThisEntity = false;
 
         /* v3.1.1 K5: the tick belongs to the message being processed —
            journal the entity before the first change so a swipe /
@@ -4633,6 +4735,80 @@ function runEffectExpiry(context, messageIndex, { turns = true } = {}) {
         const kept = [];
 
         for (const effect of rawState.effects) {
+            /* Repeating item effects: stay tied to their equipped item and
+               apply their deltas once per assistant turn / per elapsed game
+               minute (cumulative, remembered in `applied`). */
+            if (effect.repeating === "turns" || effect.repeating === "minutes") {
+                if (effect.repeating === "turns") {
+                    if (!turns || freshToolEffectIds.has(effect.id)) {
+                        kept.push(effect);
+                        continue;
+                    }
+
+                    touch();
+                    applyEffectDeltaOnce(rawState, effect);
+                    tickedThisEntity = true;
+                    if (dirty) dirty.value = true;
+                    kept.push(effect);
+                    continue;
+                }
+
+                if (!clock) {
+                    kept.push(effect);
+                    continue;
+                }
+
+                if (!Number.isFinite(effect.nextTickAt)) {
+                    if (clock.stale) {
+                        kept.push(effect);
+                        continue;
+                    }
+
+                    touch();
+                    effect.nextTickAt = clock.minutes;
+                    kept.push(effect);
+                    continue;
+                }
+
+                if (clock.minutes >= effect.nextTickAt) {
+                    touch();
+                    const elapsed = clock.minutes - effect.nextTickAt;
+
+                    if (elapsed > 0) {
+                        const stepwise = Math.min(elapsed, 10000);
+                        tickedThisEntity = true;
+                        if (dirty) dirty.value = true;
+
+                        for (let tick = 0; tick < stepwise; tick++) {
+                            applyEffectDeltaOnce(rawState, effect);
+                        }
+
+                        if (elapsed > stepwise) {
+                            const stackCount = effect.stack?.mode === "add" && Number.isInteger(effect.stack.count)
+                                ? Math.max(1, effect.stack.count)
+                                : 1;
+                            if (!effect.applied || typeof effect.applied !== "object") effect.applied = {};
+
+                            for (const [statName, rawDelta] of Object.entries(effect.stats || {})) {
+                                const actual = applyDeltaToStatBase(
+                                    rawState,
+                                    statName,
+                                    Number(rawDelta) * stackCount * (elapsed - stepwise)
+                                );
+                                if (actual !== 0) {
+                                    effect.applied[statName] = Number(effect.applied[statName] || 0) + actual;
+                                }
+                            }
+                        }
+
+                        effect.nextTickAt += elapsed;
+                    }
+                }
+
+                kept.push(effect);
+                continue;
+            }
+
             if (effect.duration === null) {
                 kept.push(effect);
                 continue;
@@ -4649,6 +4825,7 @@ function runEffectExpiry(context, messageIndex, { turns = true } = {}) {
                 if (effect.duration > 0) {
                     kept.push(effect);
                 } else {
+                    if (effect.application === "once") revertOnceEffect(rawState, effect);
                     expired.push({ entityKey, effect });
                 }
                 continue;
@@ -4685,6 +4862,7 @@ function runEffectExpiry(context, messageIndex, { turns = true } = {}) {
                stale right after the expiry point). */
             if (clock.minutes >= effect.expiresAt) {
                 touch();
+                if (effect.application === "once") revertOnceEffect(rawState, effect);
                 expired.push({ entityKey, effect });
             } else {
                 kept.push(effect);
@@ -4692,6 +4870,12 @@ function runEffectExpiry(context, messageIndex, { turns = true } = {}) {
         }
 
         rawState.effects = kept;
+
+        /* Repeating item effects changed Base without expiring: give the
+           stat history its point for this turn. */
+        if (tickedThisEntity) {
+            recordStatHistory(context, entityKey, rawState);
+        }
     }
 
     return expired;
@@ -5206,14 +5390,27 @@ function openEffectModal({ character = null, effect = null } = {}) {
                     <div class="cs-form-group">
                         <label>${csH("Unit")}</label>
                         <select id="cs-effect-unit" class="text_pole">
+                            <option value="turns" ${effect?.application !== "once" && effect?.unit !== "minutes" ? "selected" : ""}>${csH("Turns (assistant messages)")}</option>
+                            <option value="minutes" ${effect?.application !== "once" && effect?.unit === "minutes" ? "selected" : ""}>${csH("Game minutes (Game Clock)")}</option>
+                            <option value="once" ${effect?.application === "once" ? "selected" : ""}>${csH("One-time (applies once)")}</option>
+                        </select>
+                    </div>
+                    <div class="cs-form-group" id="cs-effect-duration-group">
+                        <label id="cs-effect-duration-label">${csH("Duration (empty = permanent)")}</label>
+                        <input id="cs-effect-duration" class="text_pole" type="number" min="0" value="${escapeHtml(effect?.duration ?? "")}" placeholder="3" />
+                        <select id="cs-effect-once-unit" class="text_pole" style="display:none;margin-top:6px;">
                             <option value="turns" ${effect?.unit !== "minutes" ? "selected" : ""}>${csH("Turns (assistant messages)")}</option>
                             <option value="minutes" ${effect?.unit === "minutes" ? "selected" : ""}>${csH("Game minutes (Game Clock)")}</option>
                         </select>
                     </div>
-                    <div class="cs-form-group">
-                        <label>${csH("Duration (empty = permanent)")}</label>
-                        <input id="cs-effect-duration" class="text_pole" type="number" min="0" value="${escapeHtml(effect?.duration ?? "")}" placeholder="3" />
-                    </div>
+                </div>
+
+                <div class="cs-form-group" id="cs-effect-restore-group" style="${effect?.application === "once" ? "" : "display:none"}">
+                    <label>${csH("One-time effect")}</label>
+                    <label class="cs-equipped-row">
+                        <input id="cs-effect-restore" type="checkbox" ${effect?.restoreOnRemove !== false ? "checked" : ""} />
+                        <span>${csH("Restore stat when the effect is removed")}</span>
+                    </label>
                 </div>
 
                 <div class="cs-form-group">
@@ -5264,12 +5461,43 @@ function openEffectModal({ character = null, effect = null } = {}) {
 
     modal.querySelector("#cs-effect-add-stat-row")?.addEventListener("click", () => addStatRow());
 
+    const unitSelect = modal.querySelector("#cs-effect-unit");
+    const durationGroup = modal.querySelector("#cs-effect-duration-group");
+    const durationInput = modal.querySelector("#cs-effect-duration");
+    const durationLabel = modal.querySelector("#cs-effect-duration-label");
+    const onceUnitSelect = modal.querySelector("#cs-effect-once-unit");
+    const restoreGroup = modal.querySelector("#cs-effect-restore-group");
+    const restoreInput = modal.querySelector("#cs-effect-restore");
+
+    const updateEffectModeUi = () => {
+        const isOnce = unitSelect?.value === "once";
+        /* A one-time effect may also be timed: it applies its deltas once
+           immediately, lives for the given turns/minutes, then disappears
+           (restoring per the checkbox). Empty duration = stays until
+           removed. */
+        if (durationGroup) durationGroup.style.display = "";
+        if (restoreGroup) restoreGroup.style.display = isOnce ? "" : "none";
+        if (onceUnitSelect) onceUnitSelect.style.display = isOnce ? "" : "none";
+        if (durationLabel) {
+            durationLabel.textContent = isOnce
+                ? csH("Lives for (empty = until removed)")
+                : csH("Duration (empty = permanent)");
+        }
+    };
+
+    unitSelect?.addEventListener("change", updateEffectModeUi);
+    updateEffectModeUi();
+
     /* One form reader shared by Save and Save-to-dictionary. */
     const readEffectForm = () => {
         const name = modal.querySelector("#cs-effect-name")?.value.trim() || "";
         const source = modal.querySelector("#cs-effect-source")?.value || "buff";
-        const unit = modal.querySelector("#cs-effect-unit")?.value === "minutes" ? "minutes" : "turns";
-        const durationRaw = modal.querySelector("#cs-effect-duration")?.value.trim() ?? "";
+        const unitValue = unitSelect?.value === "minutes" ? "minutes" : unitSelect?.value === "once" ? "once" : "turns";
+        const application = unitValue === "once" ? "once" : "continuous";
+        const unit = application === "once"
+            ? (onceUnitSelect?.value === "minutes" ? "minutes" : "turns")
+            : (unitValue === "minutes" ? "minutes" : "turns");
+        const durationRaw = durationInput?.value.trim() ?? "";
         const duration = durationRaw === "" ? null : Math.floor(Number(durationRaw));
 
         const stats = {};
@@ -5289,6 +5517,8 @@ function openEffectModal({ character = null, effect = null } = {}) {
             unit,
             duration,
             durationRaw,
+            application,
+            restoreOnRemove: restoreInput ? Boolean(restoreInput.checked) : true,
             stats,
             description: modal.querySelector("#cs-effect-description")?.value || ""
         };
@@ -5301,10 +5531,15 @@ function openEffectModal({ character = null, effect = null } = {}) {
         modal.querySelector("#cs-effect-source").value = ["buff", "debuff", "skill", "condition"].includes(data?.source)
             ? data.source
             : "condition";
-        modal.querySelector("#cs-effect-unit").value = data?.unit === "minutes" ? "minutes" : "turns";
+        modal.querySelector("#cs-effect-unit").value = data?.application === "once"
+            ? "once"
+            : data?.unit === "minutes" ? "minutes" : "turns";
         modal.querySelector("#cs-effect-duration").value = data?.duration === null || data?.duration === undefined
             ? ""
             : String(data.duration);
+        if (onceUnitSelect) onceUnitSelect.value = data?.unit === "minutes" ? "minutes" : "turns";
+        if (restoreInput) restoreInput.checked = data?.restoreOnRemove !== false;
+        updateEffectModeUi();
         modal.querySelector("#cs-effect-description").value = data?.description || "";
 
         if (statOptions) {
@@ -5337,6 +5572,8 @@ function openEffectModal({ character = null, effect = null } = {}) {
             source: form.source,
             unit: form.unit,
             duration: form.duration,
+            application: form.application,
+            ...(form.application === "once" ? { restoreOnRemove: form.restoreOnRemove } : {}),
             stats: form.stats,
             description: form.description
         })) {
@@ -5352,7 +5589,7 @@ function openEffectModal({ character = null, effect = null } = {}) {
     });
 
     modal.querySelector("#cs-effect-save-btn")?.addEventListener("click", async () => {
-        const { name, source, unit, duration, durationRaw, stats, description } = readEffectForm();
+        const { name, source, unit, duration, durationRaw, stats, description, application, restoreOnRemove } = readEffectForm();
 
         if (!name) {
             csToast.error("Effect name is required.");
@@ -5369,6 +5606,8 @@ function openEffectModal({ character = null, effect = null } = {}) {
             source,
             unit,
             duration,
+            application,
+            ...(application === "once" ? { restoreOnRemove } : {}),
             stats,
             description
         };
@@ -5396,6 +5635,8 @@ function openEffectModal({ character = null, effect = null } = {}) {
         if (isEdit && effect?.id) {
             const index = liveState.effects.findIndex(item => item.id === effect.id);
             const previous = index >= 0 ? liveState.effects[index] : null;
+            const statsBeforeEdit = structuredClone(liveState.stats || {});
+            const previousApplied = previous ? structuredClone(previous.applied || {}) : null;
 
             /* v3.1.1 U1: the form edits only some fields — keep the rest
                (stack, priority, tags, conditions …) and keep the running
@@ -5406,13 +5647,25 @@ function openEffectModal({ character = null, effect = null } = {}) {
                 delete merged.startedAt;
                 delete merged.expiresAt;
             }
+            delete merged.applied;
+            /* Keep the user's restore choice for one-time effects; drop
+               the stale flag when the effect is no longer one-time. */
+            if (application !== "once") delete merged.restoreOnRemove;
+
+            /* Editing a one-time effect rewinds its old applied deltas first
+               so the edited definition is applied from a clean Base. */
+            if (previous?.application === "once") revertOnceEffect(liveState, previous, { force: true });
 
             if (index >= 0) liveState.effects.splice(index, 1);
 
             const added = addEffectToState(liveState, merged, context);
 
             if (!added) {
-                if (previous) liveState.effects.splice(index, 0, previous);
+                if (previous) {
+                    previous.applied = previousApplied;
+                    liveState.effects.splice(index, 0, previous);
+                }
+                liveState.stats = statsBeforeEdit;
                 csToast.error("Could not apply the effect changes.");
                 return;
             }
@@ -5492,6 +5745,10 @@ function renderActiveEffectsLines(state, context = SillyTavern.getContext()) {
             deltas ? `(${deltas})` : "(condition)",
             `remaining: ${formatEffectRemaining(effect, context)}`
         ];
+
+        if (effect.application === "once" && !effect.repeating) {
+            parts.push(effect.restoreOnRemove === false ? "not restored on removal" : "restores on removal");
+        }
 
         if (Array.isArray(effect.tags) && effect.tags.length) {
             parts.push(`tags: ${effect.tags.join(", ")}`);
@@ -7123,12 +7380,17 @@ function computeStatePatch(state, update, opts = {}) {
          "clear":  true
        }
        Buffs / debuffs / timed skills / conditions share this format.
+       "application": "once" = the stat deltas apply ONE time when the
+       effect is added (restoreOnRemove gives them back on removal).
        Equipped-item effects are NOT declared here — they come from the
        item definition and turn on/off with the equipped flag.
     ========================================================= */
 
     if (update.effects && typeof update.effects === "object" && !Array.isArray(update.effects)) {
         if (update.effects.clear === true) {
+            for (const effect of state.effects || []) {
+                if (effect?.application === "once") revertOnceEffect(state, effect);
+            }
             state.effects = [];
         }
 
@@ -7177,6 +7439,10 @@ function computeStatePatch(state, update, opts = {}) {
             }
         }
     }
+
+    /* Equipped items: add/remove/materialize their once / per-turn /
+       per-minute effects after inventory & effect operations. */
+    syncItemEffects(state, SillyTavern.getContext());
 
     clampNumericStats(state);
 
@@ -7644,6 +7910,154 @@ function removeInventoryItem(state, target) {
     }
 }
 
+/* =========================================================
+   ITEM EFFECT DEFINITIONS
+   Each effect on an inventory item has a mode:
+     passive (default) — constant delta while the item is equipped
+     once              — applied once when equipped (optional restore)
+     turn / minute     — repeats every assistant turn / game minute
+   Passive effects stay derived at read time (src/effects.js). The other
+   modes are materialized into state.effects with a link back to the item
+   (itemName + itemEffectId) so expiry, prompts and rollback cover them.
+========================================================= */
+
+function normalizeItemEffectDefinition(raw, index = 0, itemName = "") {
+    if (!raw || typeof raw !== "object") return null;
+
+    const stats = {};
+    const rawStats = raw.stats && typeof raw.stats === "object" && !Array.isArray(raw.stats) ? raw.stats : {};
+    for (const [statName, rawDelta] of Object.entries(rawStats)) {
+        const delta = Number(rawDelta);
+        if (!String(statName).trim() || !Number.isFinite(delta) || delta === 0) continue;
+        stats[statName] = delta;
+    }
+
+    const rawId = String(raw.id ?? raw.effectId ?? "").trim();
+    const name = String(raw.name ?? "").trim() || String(itemName ?? "").trim();
+    if (!name && !Object.keys(stats).length) return null;
+
+    const mode = getItemEffectMode(raw);
+
+    return {
+        rawId,
+        fallbackId: `idx-${index}`,
+        name,
+        description: String(raw.description ?? ""),
+        stats,
+        mode,
+        restoreOnRemove: mode === "passive" ? false : raw.restoreOnRemove !== false
+    };
+}
+
+function buildMaterializedItemEffect(item, def, index, context = SillyTavern.getContext()) {
+    const clock = getGameTime(context);
+    const effectId = `item:${item.name}:${def.rawId || def.fallbackId || `idx-${index}`}`;
+    const repeating = def.mode === "turn" ? "turns" : def.mode === "minute" ? "minutes" : null;
+    const raw = {
+        id: effectId,
+        name: def.name || item.name,
+        source: "item",
+        stats: def.stats,
+        unit: "turns",
+        duration: null,
+        description: def.description || "",
+        application: "once",
+        restoreOnRemove: def.restoreOnRemove,
+        applied: {},
+        itemName: item.name,
+        itemEffectId: def.rawId || `idx-${index}`
+    };
+
+    if (repeating) raw.repeating = repeating;
+    if (def.mode === "minute") raw.nextTickAt = clock?.minutes ?? null;
+
+    return normalizeEffect(raw);
+}
+
+function itemEffectDefinitionSignature(effect) {
+    return JSON.stringify({
+        name: effect.name || "",
+        stats: effect.stats || {},
+        description: effect.description || "",
+        restoreOnRemove: effect.restoreOnRemove !== false,
+        repeating: effect.repeating || null
+    });
+}
+
+/* Reconcile materialized item effects with the inventory: equipped items
+   contribute their non-passive effects, unequipped/removed items give
+   theirs back and drop them. Returns true when anything changed. */
+function syncItemEffects(state, context = SillyTavern.getContext()) {
+    if (!state || typeof state !== "object") return false;
+    if (!Array.isArray(state.effects)) state.effects = [];
+
+    const desired = new Map();
+
+    for (const item of state.inventory || []) {
+        if (!item?.equippable || !item?.equipped) continue;
+
+        const list = Array.isArray(item.effects) ? item.effects : [];
+        for (let index = 0; index < list.length; index++) {
+            const def = normalizeItemEffectDefinition(list[index], index, item.name);
+            if (!def || def.mode === "passive") continue;
+            const id = `item:${item.name}:${def.rawId || def.fallbackId}`;
+            desired.set(id, { item, def, index });
+        }
+    }
+
+    let changed = false;
+    const nextEffects = [];
+    const matched = new Set();
+
+    for (const effect of state.effects) {
+        const linked = Boolean(effect?.itemName || effect?.itemEffectId);
+        if (!linked) {
+            nextEffects.push(effect);
+            continue;
+        }
+
+        const target = desired.get(effect.id);
+        if (!target) {
+            revertOnceEffect(state, effect);
+            changed = true;
+            continue;
+        }
+
+        matched.add(effect.id);
+        const built = buildMaterializedItemEffect(target.item, target.def, target.index, context);
+        if (!built) {
+            revertOnceEffect(state, effect);
+            changed = true;
+            continue;
+        }
+
+        if (itemEffectDefinitionSignature(effect) !== itemEffectDefinitionSignature(built)) {
+            revertOnceEffect(state, effect);
+            Object.assign(effect, built, { applied: {} });
+            if (!effect.repeating) applyEffectDeltaOnce(state, effect);
+            changed = true;
+        }
+
+        nextEffects.push(effect);
+    }
+
+    for (const [id, target] of desired) {
+        if (matched.has(id)) continue;
+        const built = buildMaterializedItemEffect(target.item, target.def, target.index, context);
+        if (!built) continue;
+        nextEffects.push(built);
+        if (!built.repeating) applyEffectDeltaOnce(state, built);
+        /* A per-turn effect born inside a tool call must not tick again in
+           the reply it belongs to (C2, same rule as addEffectToState). */
+        if (built.repeating && activeMessageStateJournal?.tool) freshToolEffectIds.add(built.id);
+        changed = true;
+    }
+
+    if (changed) state.effects = normalizeEffects(nextEffects);
+
+    return changed;
+}
+
 function clampNumericStats(state) {
     for (const stat of Object.values(state.stats || {})) {
         if (!stat || stat.type !== "number") continue;
@@ -8034,7 +8448,12 @@ function journalEffectsBefore(entityKey, state) {
     if (journal.entities.has(entityKey)) return;
     if (!journal.effects) journal.effects = new Map();
     if (journal.effects.has(entityKey)) return;
-    journal.effects.set(entityKey, structuredClone(Array.isArray(state?.effects) ? state.effects : []));
+    /* Effects AND stats: one-time / repeating effects change Base during
+       the expiry pass, so a swipe/delete must put both back. */
+    journal.effects.set(entityKey, {
+        effects: structuredClone(Array.isArray(state?.effects) ? state.effects : []),
+        stats: structuredClone(state?.stats && typeof state.stats === "object" ? state.stats : {})
+    });
 }
 
 /* The ACTIVE scene pointer is metadata, not a character_states entry —
@@ -8768,12 +9187,24 @@ function applyJournalRollback(context, messageId, journal, { keepJournal = false
     /* effects-only journal (the tick) — taken before any whole-entity
        journal of the same message, so it is the older state: apply last */
     if (journal.effects instanceof Map) {
-        for (const [entityKey, effects] of journal.effects) {
+        for (const [entityKey, snapshot] of journal.effects) {
             const state = states[entityKey];
             if (!state || typeof state !== "object") continue;
-            if (JSON.stringify(state.effects) === JSON.stringify(effects)) continue;
-            state.effects = structuredClone(effects);
-            changed = true;
+
+            /* Older journals (and persisted last-turn records) stored the
+               effects array directly; newer ones store { effects, stats }. */
+            const effects = Array.isArray(snapshot) ? snapshot : snapshot?.effects;
+            const stats = Array.isArray(snapshot) ? null : snapshot?.stats;
+
+            if (Array.isArray(effects) && JSON.stringify(state.effects) !== JSON.stringify(effects)) {
+                state.effects = structuredClone(effects);
+                changed = true;
+            }
+
+            if (stats && typeof stats === "object" && JSON.stringify(state.stats) !== JSON.stringify(stats)) {
+                state.stats = structuredClone(stats);
+                changed = true;
+            }
         }
     }
 
@@ -10940,8 +11371,13 @@ async function handleMessageReceivedCore(messageId, type) {
            ticked down by the message that created them). v3.1: a continue
            is the same turn — no second tick (C4); effects a native tool
            added for THIS reply are not ticked by it (C2). ------------- */
-        if (!isSameTurn && reportExpiredEffects(context, runEffectExpiry(context, messageId))) {
-            clockDirty = true;
+        if (!isSameTurn) {
+            const tickDirty = { value: false };
+            const expiredNow = runEffectExpiry(context, messageId, { dirty: tickDirty });
+
+            if (reportExpiredEffects(context, expiredNow) || tickDirty.value) {
+                clockDirty = true;
+            }
         }
         freshToolEffectIds.clear();
 
@@ -11726,6 +12162,8 @@ function renderCharacterStateBlock(character, state, isCurrentCharacter, skipSta
             "EFFECTS EXAMPLES (buffs, debuffs, timed skills, conditions):",
             '<STATE_UPDATE>{"character":"Bruno","effects":{"add":[{"name":"Bleeding","source":"debuff","stats":{"HP":-2},"unit":"turns","duration":3}]}}</STATE_UPDATE>',
             '<STATE_UPDATE>{"character":"Bruno","effects":{"add":[{"name":"Bound","source":"condition","unit":"minutes","duration":30,"description":"Tied up with vines."}],"remove":["Bleeding"]}}</STATE_UPDATE>',
+            'ONE-TIME effects ("application":"once") apply their stat deltas ONCE immediately (a thorn in the finger removes 5 HP once) instead of being a live modifier; "restoreOnRemove":true (default) gives the change back when the effect is removed or expires, false keeps it:',
+            '<STATE_UPDATE>{"character":"Bruno","effects":{"add":[{"name":"Thorn in finger","source":"debuff","stats":{"HP":-5},"application":"once","restoreOnRemove":true}]}}</STATE_UPDATE>',
             "",
             "INVENTORY EXAMPLES:",
             '<STATE_UPDATE>{"character":"Bruno","inventory":{"add":[{"name":"Potion","quantity":1,"description":"Healing potion.","equippable":false,"equipped":false}]}}</STATE_UPDATE>',
@@ -14610,7 +15048,8 @@ function getPresetSourceEffects(character, context = SillyTavern.getContext()) {
     const clock = getGameTime(context);
     const normalized = normalizeEffects(structuredClone(Array.isArray(state?.effects) ? state.effects : []));
 
-    return normalized.filter(effect => isEffectActiveNow(effect, clock));
+    return normalized.filter(effect => isEffectActiveNow(effect, clock))
+        .filter(effect => !effect.itemName && !effect.itemEffectId);
 }
 
 /* Effects saved in a preset are stored as relative durations (no chat
@@ -14622,6 +15061,7 @@ function prepareSchemaEffectsForPreset(effects, context = SillyTavern.getContext
 
     return normalized
         .filter(effect => isEffectActiveNow(effect, clock))
+        .filter(effect => !effect.itemName && !effect.itemEffectId)
         .map(effect => {
             const copy = structuredClone(effect);
 
@@ -18816,6 +19256,64 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
         }
     });
 
+    /* ---- item effects editor: delegated clicks (rows may be added
+       dynamically, e.g. dictionary picks and insert-above/below) ------- */
+    overlay.addEventListener("click", event => {
+        const itemRow = event.target.closest?.(".cs-edit-item-row");
+        if (!itemRow || !overlay.contains(itemRow)) return;
+
+        if (event.target.closest?.(".cs-item-effect-add")) {
+            const rows = itemRow.querySelector(".cs-item-effect-rows");
+            if (!rows) return;
+
+            const statNames = getEditorItemEffectStatNames(overlay);
+            const holder = document.createElement("div");
+            holder.innerHTML = renderItemEffectRowHtml({ id: newItemEffectId() }, statNames);
+            rows.appendChild(holder.firstElementChild);
+            return;
+        }
+
+        if (event.target.closest?.(".cs-item-effect-add-stat")) {
+            const effectRow = event.target.closest(".cs-item-effect-row");
+            const stats = effectRow?.querySelector(".cs-item-effect-stats");
+            if (!stats) return;
+
+            const statNames = getEditorItemEffectStatNames(overlay);
+            const holder = document.createElement("div");
+            holder.innerHTML = renderItemEffectStatRowHtml(statNames[0] || "", "", statNames);
+            stats.appendChild(holder.firstElementChild);
+            return;
+        }
+
+        if (event.target.closest?.(".cs-item-effect-remove-stat")) {
+            event.target.closest(".cs-item-effect-stat-row")?.remove();
+            return;
+        }
+
+        if (event.target.closest?.(".cs-item-effect-remove")) {
+            const effectRow = event.target.closest(".cs-item-effect-row");
+            if (!effectRow) return;
+
+            const siblings = effectRow.parentElement?.querySelectorAll(".cs-item-effect-row").length ?? 1;
+            if (siblings <= 1 && !effectRow.querySelector(".cs-item-effect-name")?.value.trim()
+                && !effectRow.querySelector(".cs-item-effect-delta")?.value) {
+                return;
+            }
+
+            effectRow.remove();
+            return;
+        }
+    });
+
+    /* Mode select: hide the restore checkbox for passive effects. */
+    overlay.addEventListener("change", event => {
+        if (!event.target.classList?.contains("cs-item-effect-mode")) return;
+
+        const effectRow = event.target.closest(".cs-item-effect-row");
+        const restoreWrap = effectRow?.querySelector(".cs-item-effect-restore-wrap");
+        if (restoreWrap) restoreWrap.hidden = event.target.value === "passive";
+    });
+
     /* Per-row Mod→Base fold (runtime editor only): updates the inputs
        in place — the change persists when Save Chat runs. */
     overlay.addEventListener("click", event => {
@@ -18889,6 +19387,8 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
                 equippable.checked = true;
                 if (equipped) equipped.disabled = false;
             }
+
+            setItemEffectsEditorRows(row, data?.effects || [], getEditorItemEffectStatNames(overlay));
         });
     });
 
@@ -19185,7 +19685,8 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
                 name,
                 description: row.querySelector(".cs-edit-item-description")?.value || "",
                 quantity: Number.isFinite(quantity) && quantity > 0 ? Math.floor(quantity) : 1,
-                equippable: Boolean(row.querySelector(".cs-edit-item-equippable")?.checked)
+                equippable: Boolean(row.querySelector(".cs-edit-item-equippable")?.checked),
+                effects: readItemEffectsFromRow(row)
             })) {
                 csToast.success(csT("Saved to the dictionary: {name}", { name }));
             }
@@ -19624,6 +20125,9 @@ function renderEffectsPanelHtml(state) {
             .map(([statName, delta]) => `<span class="cs-effect-delta ${Number(delta) >= 0 ? "cs-positive" : "cs-negative"}">${escapeHtml(applyCsMacros(statName))} ${Number(delta) > 0 ? "+" : ""}${escapeHtml(formatPlainValue(delta))}</span>`)
             .join("");
         const stack = effect.stack?.count > 1 ? `<span class="cs-effect-tag">×${escapeHtml(String(effect.stack.count))}</span>` : "";
+        const restoreTag = effect.application === "once" && !effect.repeating
+            ? `<span class="cs-effect-tag">${escapeHtml(csT(effect.restoreOnRemove === false ? "not restored" : "restores"))}</span>`
+            : "";
 
         return `
             <div class="cs-effect-card cs-effect-chip cs-effect-${escapeHtml(effect.source)}${editable ? " cs-effect-editable" : ""}" data-cs-effect-id="${escapeHtml(effect.id)}" ${editable ? `role="button" tabindex="0"` : ""}>
@@ -19631,6 +20135,7 @@ function renderEffectsPanelHtml(state) {
                     <span class="cs-effect-card-name">${renderRichText(effect.name)}</span>
                     <span class="cs-effect-tag">${escapeHtml(effectSourceLabel(effect.source))}</span>
                     ${stack}
+                    ${restoreTag}
                     <span class="cs-effect-card-remaining">${escapeHtml(formatEffectRemainingUi(effect))}</span>
                     ${editable ? `<button class="cs-effect-remove cs-icon-btn" type="button" data-cs-effect-id="${escapeHtml(effect.id)}" title="${escapeHtml(csT("Delete"))}" aria-label="${escapeHtml(csT("Delete"))}">${csIcon("xmark")}</button>` : ""}
                 </div>
@@ -19937,7 +20442,11 @@ globalThis.__csFeaturesForTests = {
     renderSheetHeaderActions: options => renderSheetHeaderActions(options),
     renderStatsEmptyState: (isUser, isSideNpc) => renderStatsEmptyState(isUser, isSideNpc),
     fillReconcileRequest: () => fillReconcileRequest(),
-    buildReconcileRequestText: () => buildReconcileRequestText()
+    buildReconcileRequestText: () => buildReconcileRequestText(),
+    /* once-effects / item effects (one-time & repeating) */
+    applyStateUpdate: (update, character) => applyStateUpdate(update, character),
+    getLiveStateForEntity: character => getLiveStateForEntity(character),
+    runEffectExpiry: (context, messageIndex, opts) => runEffectExpiry(context, messageIndex, opts)
 };
 
 /* Delegated quick-edit / pin handling for a view-mode sheet. */
@@ -20749,6 +21258,9 @@ function renderActiveEffectsChips(state, { withAdd = true } = {}) {
             `[${effectSourceLabel(effect.source)}] ${applyCsMacros(effect.name)}`,
             deltas ? deltas : `(${csT("condition")})`,
             formatEffectRemainingUi(effect),
+            effect.application === "once" && !effect.repeating
+                ? csT(effect.restoreOnRemove === false ? "not restored on removal" : "restores on removal")
+                : "",
             applyCsMacros(effect.description || ""),
             editable ? csT("Click to edit") : csT("Comes from an equipped item — unequip to remove")
         ].filter(Boolean).join(" · ");
@@ -22197,7 +22709,7 @@ function readEditorFormIntoState(overlay, state) {
             description,
             equippable,
             equipped,
-            effects: previousItemsByName.get(name)?.effects || []
+            effects: readItemEffectsFromRow(row, previousItemsByName.get(name)?.effects || [])
         });
     }
 
@@ -22364,6 +22876,9 @@ async function saveRuntimeChatEditor(overlay) {
     /* A pasted JSON block in the Custom text area becomes the structured
        custom object again (AI updates will merge on top of it). */
     adoptEditorCustomText(overlay, state);
+
+    /* Applying / removing / editing equipped item effects in the editor. */
+    syncItemEffects(state, context);
 
     context.chatMetadata.character_states[key] = normalizeRuntimeState(state);
 
@@ -22613,6 +23128,149 @@ function addSkillEditorRow(overlay, anchorRow = null, position = null) {
 }
 
 
+/* ---- inventory item effect editor helpers --------------------------- */
+
+function newItemEffectId() {
+    return `ief-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function getNumberStatNamesForEffects(source) {
+    const stats = source?.stats && typeof source.stats === "object" ? source.stats : {};
+    return Object.entries(stats)
+        .filter(([, stat]) => stat?.type === "number")
+        .map(([name]) => name)
+        .sort((a, b) => a.localeCompare(b));
+}
+
+function getEditorItemEffectStatNames(overlay) {
+    const names = getNumberStatNamesForEffects(overlay?._editState);
+    if (names.length) return names;
+
+    const fromDom = [...(overlay?.querySelectorAll?.("#cs-edit-stats .cs-edit-stat-row") || [])]
+        .map(row => row.querySelector(".cs-edit-stat-name-input")?.value?.trim()
+            || row.dataset.originalName
+            || "")
+        .filter(Boolean);
+
+    return [...new Set(fromDom)].sort((a, b) => a.localeCompare(b));
+}
+
+function renderItemEffectStatRowHtml(statName, delta, statNames) {
+    const names = statNames.includes(statName)
+        ? statNames
+        : statName ? [...statNames, statName] : statNames;
+    const options = names
+        .map(name => `<option value="${escapeHtml(name)}" ${name === statName ? "selected" : ""}>${escapeHtml(name)}</option>`)
+        .join("");
+
+    return `
+        <div class="cs-item-effect-stat-row">
+            <select class="text_pole cs-item-effect-stat">${options || `<option value="">${csH("No number stats")}</option>`}</select>
+            <input class="text_pole cs-item-effect-delta" type="number" step="any" value="${escapeHtml(delta ?? "")}" placeholder="+5 / -5" />
+            <button class="menu_button cs-item-effect-remove-stat" type="button" title="${csH("Remove this delta")}">×</button>
+        </div>`;
+}
+
+function renderItemEffectRowHtml(rawEffect, statNames) {
+    const effect = rawEffect && typeof rawEffect === "object" ? rawEffect : {};
+    const mode = getItemEffectMode(effect);
+    const restore = effect.restoreOnRemove !== false;
+    const statEntries = Object.entries(effect.stats && typeof effect.stats === "object" ? effect.stats : {});
+    const statRows = (statEntries.length ? statEntries : [["", ""]])
+        .map(([statName, delta]) => renderItemEffectStatRowHtml(statName, delta, statNames))
+        .join("");
+    const modeOptions = [
+        ["passive", "While equipped (constant)"],
+        ["once", "One-time"],
+        ["turn", "Each turn"],
+        ["minute", "Each minute"]
+    ].map(([value, label]) => `<option value="${value}" ${mode === value ? "selected" : ""}>${csH(label)}</option>`).join("");
+
+    return `
+        <div class="cs-item-effect-row" data-effect-id="${escapeHtml(String(effect.id ?? effect.effectId ?? ""))}">
+            <div class="cs-item-effect-head">
+                <input class="text_pole cs-item-effect-name" type="text" value="${escapeHtml(effect.name ?? "")}" placeholder="${csH("Effect name")}" />
+                <select class="text_pole cs-item-effect-mode">${modeOptions}</select>
+                <label class="cs-equipped-row cs-item-effect-restore-wrap" ${mode === "passive" ? "hidden" : ""}>
+                    <input class="cs-item-effect-restore" type="checkbox" ${restore ? "checked" : ""} />
+                    <span>${csH("Restore on removal")}</span>
+                </label>
+                <button class="menu_button cs-item-effect-remove" type="button" title="${csH("Remove this effect")}">×</button>
+            </div>
+            <div class="cs-item-effect-stats">${statRows}</div>
+            <button class="cs-chip cs-chip-soft cs-item-effect-add-stat" type="button">${csH("＋ Stat delta")}</button>
+        </div>`;
+}
+
+function renderItemEffectRowsInnerHtml(effects, statNames) {
+    const list = Array.isArray(effects) ? effects : [];
+    return list.map(effect => renderItemEffectRowHtml(effect, statNames)).join("");
+}
+
+function renderItemEffectsEditorHtml(effects, statNames) {
+    return `
+        <div class="cs-item-effects-editor">
+            <div class="cs-item-effects-label">
+                <span>${csH("Item effects")}</span>
+                <span class="cs-item-effects-hint">${csH("Passive applies while equipped; one-time / per turn / per minute fire when equipped")}</span>
+            </div>
+            <div class="cs-item-effect-rows">${renderItemEffectRowsInnerHtml(effects, statNames)}</div>
+            <button class="cs-chip cs-chip-soft cs-item-effect-add" type="button">${csH("＋ Effect")}</button>
+        </div>`;
+}
+
+function setItemEffectsEditorRows(row, effects, statNames) {
+    const container = row?.querySelector(".cs-item-effect-rows");
+    if (container) container.innerHTML = renderItemEffectRowsInnerHtml(effects, statNames);
+}
+
+function readItemEffectsFromRow(row, previousEffects = []) {
+    const previousById = new Map();
+    (Array.isArray(previousEffects) ? previousEffects : []).forEach((effect, index) => {
+        if (!effect || typeof effect !== "object") return;
+        previousById.set(String(effect.id ?? effect.effectId ?? `idx-${index}`), effect);
+    });
+
+    const effects = [];
+
+    row.querySelectorAll(".cs-item-effect-row").forEach((effectRow, index) => {
+        const stats = {};
+
+        effectRow.querySelectorAll(".cs-item-effect-stat-row").forEach(statRow => {
+            const statName = statRow.querySelector(".cs-item-effect-stat")?.value || "";
+            const delta = Number(statRow.querySelector(".cs-item-effect-delta")?.value);
+            if (statName && Number.isFinite(delta) && delta !== 0) stats[statName] = delta;
+        });
+
+        const name = effectRow.querySelector(".cs-item-effect-name")?.value.trim() || "";
+        if (!name && !Object.keys(stats).length) return;
+
+        const mode = effectRow.querySelector(".cs-item-effect-mode")?.value || "passive";
+        const restore = Boolean(effectRow.querySelector(".cs-item-effect-restore")?.checked);
+        let id = effectRow.dataset.effectId || "";
+        if (!id) {
+            id = newItemEffectId();
+            effectRow.dataset.effectId = id;
+        }
+
+        const previous = previousById.get(id) || previousById.get(`idx-${index}`);
+        const next = {
+            ...(previous && typeof previous === "object" ? structuredClone(previous) : {}),
+            id,
+            name,
+            stats,
+            mode
+        };
+
+        if (mode === "passive") delete next.restoreOnRemove;
+        else next.restoreOnRemove = restore;
+
+        effects.push(next);
+    });
+
+    return effects;
+}
+
 function renderInventoryView(state) {
     if (!Array.isArray(state.inventory) || !state.inventory.length) {
         return `<div class="cs-empty-card"><div class="cs-empty-text">${escapeHtml(csT("No items"))}</div></div>`;
@@ -22628,9 +23286,21 @@ function renderInventoryView(state) {
                 const deltas = Object.entries(effect?.stats || {})
                     .map(([statName, delta]) => `${statName} ${delta > 0 ? "+" : ""}${delta}`)
                     .join(", ");
-                const label = [effect?.name, deltas].filter(Boolean).join(" · ");
+                const mode = getItemEffectMode(effect);
+                const modeLabel = mode === "once" ? csT("one-time")
+                    : mode === "turn" ? csT("every turn")
+                    : mode === "minute" ? csT("every minute")
+                    : "";
+                const label = [effect?.name, deltas, modeLabel].filter(Boolean).join(" · ");
+                const title = mode === "passive"
+                    ? (item.equipped ? csT("Active while equipped") : csT("Applies when equipped"))
+                    : mode === "once"
+                        ? csT("One-time when equipped")
+                        : mode === "turn"
+                            ? csT("Every turn while equipped")
+                            : csT("Every minute while equipped");
 
-                return `<span class="cs-item-effect-tag" title="${item.equipped ? csH("Active while equipped") : csH("Applies when equipped")}">${escapeHtml(applyCsMacros(label))}</span>`;
+                return `<span class="cs-item-effect-tag" title="${escapeHtml(title)}">${escapeHtml(applyCsMacros(label))}</span>`;
             }).join("")
             : "";
 
@@ -22654,9 +23324,10 @@ function renderInventoryView(state) {
 
 function renderInventoryEditor(state) {
     const inventory = Array.isArray(state.inventory) ? state.inventory : [];
+    const statNames = getNumberStatNamesForEffects(state);
 
     const rows = inventory.map(item => `
-        <div class="cs-edit-item-row cs-drag-row" draggable="true">
+        <div class="cs-edit-item-row cs-drag-row" draggable="true" data-item-effects-source="1">
             <div class="cs-edit-item-fields">
                 <div class="cs-edit-row-topline">
                     <span class="cs-drag-handle" title="${csH("Drag to reorder")}">☷</span>
@@ -22703,6 +23374,8 @@ function renderInventoryEditor(state) {
                         <span>${csH("Equipped")}</span>
                     </label>
                 </div>
+
+                <div class="cs-item-effects-host">${renderItemEffectsEditorHtml(item.effects, statNames)}</div>
             </div>
 
             <div class="cs-edit-row-actions">
@@ -22779,6 +23452,7 @@ function addInventoryEditorRow(overlay, anchorRow = null, position = null) {
     const row = document.createElement("div");
     row.className = "cs-edit-item-row cs-drag-row";
     row.draggable = true;
+    const editorStatNames = getEditorItemEffectStatNames(overlay);
 
     row.innerHTML = `
         <div class="cs-edit-item-fields">
@@ -22818,6 +23492,8 @@ function addInventoryEditorRow(overlay, anchorRow = null, position = null) {
                     <span>${csH("Equipped")}</span>
                 </label>
             </div>
+
+            <div class="cs-item-effects-host">${renderItemEffectsEditorHtml([], editorStatNames)}</div>
         </div>
 
         <div class="cs-edit-row-actions">
@@ -22886,7 +23562,8 @@ function addInventoryEditorRow(overlay, anchorRow = null, position = null) {
             name,
             description: row.querySelector(".cs-edit-item-description")?.value || "",
             quantity: Number.isFinite(quantity) && quantity > 0 ? Math.floor(quantity) : 1,
-            equippable: Boolean(row.querySelector(".cs-edit-item-equippable")?.checked)
+            equippable: Boolean(row.querySelector(".cs-edit-item-equippable")?.checked),
+            effects: readItemEffectsFromRow(row)
         })) {
             csToast.success(csT("Saved to the dictionary: {name}", { name }));
         }
@@ -25661,7 +26338,7 @@ function registerCharacterStateTool() {
                     },
                     effects: {
                         type: "object",
-                        description: "Add/remove/clear active effects.",
+                        description: "Add/remove/clear active effects. An effect add with \"application\": \"once\" applies its stat deltas ONE time immediately (e.g. a thorn removing 5 HP once) instead of being a live modifier; \"restoreOnRemove\" (default true) gives that change back when the effect is removed or expires.",
                         properties: {
                             add: {
                                 type: "array",
@@ -25673,6 +26350,8 @@ function registerCharacterStateTool() {
                                         stats: { type: "object", description: "Map of stat key to numeric delta.", additionalProperties: true },
                                         unit: { type: "string", enum: ["turns", "minutes"] },
                                         duration: { type: "number" },
+                                        application: { type: "string", enum: ["continuous", "once"], description: "\"once\" = apply the stat deltas one time when added. Default: continuous." },
+                                        restoreOnRemove: { type: "boolean", description: "One-time effects only: restore the applied stat changes on removal/expiry. Default: true." },
                                         description: { type: "string" }
                                     }
                                 }
@@ -26060,7 +26739,9 @@ function registerCharacterStateTool() {
             name: "state_add_effect",
             displayName: "Add Effect",
             description:
-                "Add one timed effect (buff, debuff, timed skill, condition) to an entity. Requires a name; optional source (buff|debuff|item|skill|condition), stats deltas {StatName: delta}, unit (turns|minutes), duration and description.",
+                "Add one effect (buff, debuff, timed skill, condition) to an entity. Requires a name; optional source (buff|debuff|item|skill|condition), stats deltas {StatName: delta}, unit (turns|minutes), duration and description. " +
+                "\"application\": \"once\" makes the stat deltas apply ONE time immediately (e.g. a thorn removing 5 HP once) instead of being a live modifier; " +
+                "for one-time effects \"restoreOnRemove\": true (default) gives the stat back when the effect is removed or expires, false keeps the change.",
             parameters: {
                 type: "object",
                 properties: {
@@ -26076,6 +26757,8 @@ function registerCharacterStateTool() {
                             stats: { type: "object", additionalProperties: true },
                             unit: { type: "string", enum: ["turns", "minutes"] },
                             duration: { type: "number" },
+                            application: { type: "string", enum: ["continuous", "once"], description: "\"once\" = apply the stat deltas one time when added (not a live modifier). Default: continuous." },
+                            restoreOnRemove: { type: "boolean", description: "One-time effects only: give the applied stat changes back when the effect is removed/expires. Default: true." },
                             description: { type: "string" }
                         },
                         required: ["name"]

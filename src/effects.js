@@ -43,8 +43,44 @@ export function normalizeEffect(effect, index = 0) {
         duration,
         startedAt: Number.isFinite(Number(effect.startedAt)) ? Number(effect.startedAt) : null,
         expiresAt: Number.isFinite(Number(effect.expiresAt)) ? Number(effect.expiresAt) : null,
-        description: String(effect.description ?? "")
+        description: String(effect.description ?? ""),
+        /* "continuous" = the delta is read from stats while the effect is
+           active (old behaviour). "once" = the deltas were applied to the
+           stat Base once when the effect was added; `applied` remembers the
+           real change so removal can optionally give it back. */
+        application: effect.application === "once" ? "once" : "continuous"
     };
+
+    if (normalized.application === "once") {
+        normalized.restoreOnRemove = effect.restoreOnRemove !== false;
+
+        if (effect.applied && typeof effect.applied === "object" && !Array.isArray(effect.applied)) {
+            const applied = {};
+            for (const [statName, rawValue] of Object.entries(effect.applied)) {
+                const value = Number(rawValue);
+                if (!String(statName).trim() || !Number.isFinite(value)) continue;
+                applied[statName] = value;
+            }
+            normalized.applied = applied;
+        }
+    }
+
+    /* Materialized effects of an equipped inventory item (mode once / per
+       turn / per minute). They live in state.effects so the normal expiry
+       pass, journal and swipe rollback cover them; itemName/itemEffectId
+       tie them back to the item definition. */
+    if (typeof effect.itemName === "string" && effect.itemName.trim()) {
+        normalized.itemName = effect.itemName.trim();
+    }
+    if (typeof effect.itemEffectId === "string" && effect.itemEffectId.trim()) {
+        normalized.itemEffectId = effect.itemEffectId.trim();
+    }
+    if (effect.repeating === "turns" || effect.repeating === "minutes") {
+        normalized.repeating = effect.repeating;
+    }
+    if (Number.isFinite(Number(effect.nextTickAt)) && effect.nextTickAt !== null && effect.nextTickAt !== "") {
+        normalized.nextTickAt = Number(effect.nextTickAt);
+    }
 
     /* B3 optional advanced fields — carried data only, no semantics. */
     if (Array.isArray(effect.tags)) {
@@ -101,7 +137,18 @@ export function normalizeEffects(effects) {
     return result;
 }
 
-/* Effects derived from equipped items (never stored in effects[]). */
+/* Item effect definitions default to "passive" (the old behaviour: constant
+   delta while equipped). Other modes are materialized into state.effects by
+   the runtime sync so they get expiry/journal/rollback coverage. */
+export function getItemEffectMode(rawEffect) {
+    const mode = String(rawEffect?.mode ?? rawEffect?.application ?? "").trim().toLowerCase();
+    if (mode === "once" || mode === "turn" || mode === "minute") return mode;
+    return "passive";
+}
+
+/* Effects derived from equipped items (never stored in effects[]): only the
+   passive/constant ones. Once / per-turn / per-minute item effects are
+   materialized into state.effects instead. */
 function getEquippedItemEffects(state) {
     const result = [];
 
@@ -109,10 +156,13 @@ function getEquippedItemEffects(state) {
         if (!item?.equippable || !item?.equipped) continue;
 
         for (const rawEffect of item.effects || []) {
+            if (getItemEffectMode(rawEffect) !== "passive") continue;
+
             const effect = normalizeEffect({
                 ...rawEffect,
                 name: String(rawEffect.name || item.name).trim() || item.name,
                 source: "item",
+                application: "continuous",
                 duration: null
             }, result.length);
 
@@ -134,6 +184,10 @@ export function getEffectDeltaForStat(state, statName) {
     let total = 0;
 
     for (const effect of getActiveEffects(state)) {
+        /* One-time and repeating item effects already changed stat Base —
+           they are not an always-on delta. */
+        if (effect.application === "once" || effect.repeating) continue;
+
         const rawDelta = Number(effect.stats?.[statName]);
 
         if (!Number.isFinite(rawDelta)) continue;
