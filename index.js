@@ -6,6 +6,7 @@
  * Licensed under the GNU General Public License v3.0 — see LICENSE.
  */
 import { CS_VI } from "./src/i18n-vi.js";
+import { CS_RU } from "./src/i18n-ru.js";
 import { BUILTIN_PRESET_VARIANTS, buildBuiltinPresetGenres } from "./src/builtin-presets.js";
 import { escapeHtml, formatNumber, formatPlainValue, levenshteinWithin2 } from "./src/text-utils.js";
 import { isPlainJsonObject, diffJsonTree, applyJsonTreeOps } from "./src/json-tree.js";
@@ -22109,10 +22110,10 @@ let sheetRefreshQueued = false;
 
 /* =========================================================
    UI FOUNDATION (v3)
-   - csT(): bilingual EN/VI strings. English text IS the key, so any string
-     without a Vietnamese entry simply stays English (safe, incremental).
-     Default language is English ("en"); choosing Auto in Settings follows
-     ST's locale, or the user can pick a language explicitly.
+   - csT(): EN/VI/RU strings. English text IS the key, so any string
+     without an entry in the active language simply stays English (safe,
+     incremental). Default language is English ("en"); choosing Auto in
+     Settings follows ST's locale, or the user can pick a language explicitly.
    - csConfirm()/csPrompt(): ST's themed popups (callGenericPopup) with a
      native confirm/prompt fallback (tests, very old ST builds).
    - Overlay behaviours for EVERY Character State overlay, installed once:
@@ -22123,14 +22124,16 @@ let sheetRefreshQueued = false;
 function getCsLanguage() {
     try {
         const choice = getExtensionSettings().uiLanguage;
-        if (choice === "en" || choice === "vi") return choice;
+        if (choice === "en" || choice === "vi" || choice === "ru") return choice;
     } catch {
         /* settings unreadable — fall through to the ST locale */
     }
 
     try {
         const locale = String(SillyTavern.getContext()?.getCurrentLocale?.() || globalThis.navigator?.language || "en").toLowerCase();
-        return locale.startsWith("vi") ? "vi" : "en";
+        if (locale.startsWith("vi")) return "vi";
+        if (locale.startsWith("ru")) return "ru";
+        return "en";
     } catch {
         return "en";
     }
@@ -22139,8 +22142,10 @@ function getCsLanguage() {
 /* csT("No stats match \"{q}\".", { q }) — vars are substituted AFTER the
    lookup and are NOT escaped: escape at the HTML sink as usual. */
 function csT(text, vars = null) {
-    let result = getCsLanguage() === "vi" && Object.prototype.hasOwnProperty.call(CS_VI, text)
-        ? CS_VI[text]
+    const language = getCsLanguage();
+    const dictionary = language === "ru" ? CS_RU : language === "vi" ? CS_VI : null;
+    let result = dictionary && Object.prototype.hasOwnProperty.call(dictionary, text)
+        ? dictionary[text]
         : text;
 
     if (vars) {
@@ -23281,9 +23286,10 @@ function openSettingsOverlay() {
                     <div class="cs-settings-row">
                         <label class="cs-settings-label" for="cs-set-ui-language">${escapeHtml(csT("Interface language"))}${getCsLanguage() === "vi" ? " · Interface language" : ""}</label>
                         <select id="cs-set-ui-language" class="text_pole cs-log-select" style="width:240px;">
-                            <option value="auto" ${settings.uiLanguage !== "en" && settings.uiLanguage !== "vi" ? "selected" : ""}>${escapeHtml(csT("Auto (follow SillyTavern)"))}</option>
+                            <option value="auto" ${settings.uiLanguage !== "en" && settings.uiLanguage !== "vi" && settings.uiLanguage !== "ru" ? "selected" : ""}>${escapeHtml(csT("Auto (follow SillyTavern)"))}</option>
                             <option value="en" ${settings.uiLanguage === "en" ? "selected" : ""}>English</option>
                             <option value="vi" ${settings.uiLanguage === "vi" ? "selected" : ""}>Tiếng Việt</option>
+                            <option value="ru" ${settings.uiLanguage === "ru" ? "selected" : ""}>Русский</option>
                         </select>
                     </div>
                     <div class="cs-settings-row">
@@ -23448,7 +23454,7 @@ function openSettingsOverlay() {
             uiMode: overlay.querySelector("#cs-set-ui-mode")?.value === "simple" ? "simple" : "advanced",
             modelHealth: Boolean(overlay.querySelector("#cs-set-model-health")?.checked),
             hudEnabled: Boolean(overlay.querySelector("#cs-set-hud")?.checked),
-            uiLanguage: uiLanguage === "en" || uiLanguage === "vi" ? uiLanguage : "auto",
+            uiLanguage: uiLanguage === "en" || uiLanguage === "vi" || uiLanguage === "ru" ? uiLanguage : "auto",
             eventCardsExpanded: Boolean(overlay.querySelector("#cs-set-event-cards-expanded")?.checked),
             eventCardSnapshotRow: Boolean(overlay.querySelector("#cs-set-event-card-snapshot")?.checked),
             heuristicEnabled: heuristic,
