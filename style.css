@@ -2381,3 +2381,38 @@ details.cs-event-card[open] .cs-event-card-more i { transform: rotate(180deg); }
     color: var(--SmartThemeEmColor, #8b95a7);
     line-height: 1.4;
 }
+
+/* ---- Author dictionary (v3.6) ---------------------------------------- */
+.cs-dict-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 auto;
+}
+
+.cs-dict-row {
+    align-items: center;
+    gap: 8px;
+    padding: 8px 20px;
+}
+
+.cs-dict-row .cs-log-main {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.cs-dict-snippet {
+    color: var(--cs-muted);
+    font-size: 11.5px;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+}
+
+.cs-dict-empty {
+    padding: 32px 20px;
+    text-align: center;
+    color: var(--cs-muted);
+    font-size: 13px;
+    line-height: 1.5;
+}

@@ -993,4 +993,27 @@ export const CS_RU = {
         "Компонент \"{name}\": у этого персонажа уже есть все поля — добавлять нечего.",
     "Component \"{name}\": {n} field(s) added, {m} already there (kept as they are).":
         "Компонент \"{name}\": добавлено полей — {n}, уже существовало — {m} (оставлены без изменений).",
+    /* v3.8 dictionary */
+    "Dictionary": "Словарь",
+    "Dictionary — Stats": "Словарь — Характеристики",
+    "Dictionary — Skills": "Словарь — Навыки",
+    "Dictionary — Items": "Словарь — Предметы",
+    "Dictionary — Effects": "Словарь — Эффекты",
+    "Your personal library — never sent to the AI.": "Ваша личная библиотека — никогда не передаётся нейросети.",
+    "Search the dictionary…": "Поиск по словарю…",
+    "Insert": "Вставить",
+    "Delete from the dictionary": "Удалить из словаря",
+    "No matches.": "Ничего не найдено.",
+    "The dictionary is empty — save entries from an editor with the 📖 button.":
+        "Словарь пуст — сохраните записи из редактора кнопкой 📖.",
+    "{n} entries": "Записей: {n}",
+    "Saved to the dictionary: {name}": "Сохранено в словарь: {name}",
+    "Inserted from the dictionary: {name}": "Вставлено из словаря: {name}",
+    "Save to dictionary": "В словарь",
+    "Save the current form into the dictionary": "Сохранить текущую форму в словарь",
+    "Search the dictionary and fill this form": "Найти в словаре и заполнить форму",
+    "Save this skill to the dictionary": "Сохранить этот навык в словарь",
+    "Save this item to the dictionary": "Сохранить этот предмет в словарь",
+    "Search the dictionary and add a skill": "Найти в словаре и добавить навык",
+    "Search the dictionary and add an item": "Найти в словаре и добавить предмет",
 };

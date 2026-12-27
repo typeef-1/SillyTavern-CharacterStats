@@ -4757,6 +4757,219 @@ async function removeEffectManually(character, effectId) {
     return true;
 }
 
+/* =========================================================
+   AUTHOR DICTIONARY (v3.6, localStorage — author-only)
+   A per-section personal library of ready-made stat
+   definitions, skills, items and effects. Editors offer a
+   📚 search: picking an entry fills the form (or adds a
+   row), and the 📖 button in an editor saves the current
+   entry back into the library. Nothing here ever reaches
+   the AI — the dictionary is never serialized into a
+   prompt, a schema or a preset.
+========================================================= */
+
+const DICTIONARY_STORAGE_KEY = "character-state:dictionary:v1";
+
+const DICTIONARY_SECTION_TITLES = {
+    stats: "Dictionary — Stats",
+    skills: "Dictionary — Skills",
+    inventory: "Dictionary — Items",
+    effects: "Dictionary — Effects"
+};
+
+function dictionaryRead() {
+    try {
+        const raw = globalThis.localStorage?.getItem(DICTIONARY_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : null;
+        const store = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? parsed
+            : {};
+
+        for (const section of Object.keys(DICTIONARY_SECTION_TITLES)) {
+            if (!Array.isArray(store[section])) store[section] = [];
+        }
+
+        return store;
+    } catch {
+        return { stats: [], skills: [], inventory: [], effects: [] };
+    }
+}
+
+function dictionaryWrite(store) {
+    try {
+        globalThis.localStorage?.setItem(DICTIONARY_STORAGE_KEY, JSON.stringify(store));
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/* Searchable text of an entry: name + description + value-ish fields. */
+function dictionaryEntryText(entry) {
+    const data = entry?.data || {};
+    const parts = [entry?.name || "", data?.description || ""];
+
+    if (data?.base !== undefined && data?.base !== null) parts.push(String(data.base));
+    if (Array.isArray(data?.options)) parts.push(data.options.join(" "));
+
+    return parts.join(" ").toLowerCase();
+}
+
+/* Ranked matches: name-starts-with first, then newest. Empty query = all. */
+function dictionarySearch(section, query, limit = 30) {
+    const needle = String(query ?? "").trim().toLowerCase();
+    const entries = (dictionaryRead()[section] || []).slice();
+
+    const filtered = needle
+        ? entries.filter(entry => dictionaryEntryText(entry).includes(needle))
+        : entries;
+
+    return filtered
+        .sort((a, b) => {
+            const aStarts = String(a?.name || "").toLowerCase().startsWith(needle) ? 0 : 1;
+            const bStarts = String(b?.name || "").toLowerCase().startsWith(needle) ? 0 : 1;
+            return aStarts - bStarts || (b?.ts || 0) - (a?.ts || 0);
+        })
+        .slice(0, limit);
+}
+
+/* Insert or overwrite (same name, case-insensitive). */
+function dictionaryAddEntry(section, name, data) {
+    const cleanName = String(name ?? "").trim();
+
+    if (!cleanName || !DICTIONARY_SECTION_TITLES[section]) return false;
+
+    const store = dictionaryRead();
+    const list = store[section];
+    const needle = cleanName.toLowerCase();
+    const existingIndex = list.findIndex(entry =>
+        String(entry?.name || "").trim().toLowerCase() === needle
+    );
+
+    const entry = {
+        id: existingIndex >= 0
+            ? list[existingIndex].id
+            : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        ts: Date.now(),
+        name: cleanName,
+        data: structuredClone(data)
+    };
+
+    if (existingIndex >= 0) list[existingIndex] = entry;
+    else list.push(entry);
+
+    if (!dictionaryWrite(store)) {
+        csToast.error("Could not write the dictionary to localStorage.");
+        return false;
+    }
+
+    return true;
+}
+
+function dictionaryRemoveEntry(section, id) {
+    const store = dictionaryRead();
+    const before = store[section].length;
+    store[section] = store[section].filter(entry => entry?.id !== id);
+
+    if (store[section].length === before) return false;
+    return dictionaryWrite(store);
+}
+
+/*
+ * Dictionary picker window. `apply(data, name)` receives a deep clone of
+ * the stored entry; it may close the picker itself by removing
+ * #cs-dictionary-overlay (single-form editors do, row editors don't —
+ * so several rows can be inserted in a row).
+ */
+function openDictionaryPicker(section, apply) {
+    if (!DICTIONARY_SECTION_TITLES[section]) return;
+
+    document.getElementById("cs-dictionary-overlay")?.remove();
+
+    const overlay = document.createElement("div");
+    overlay.id = "cs-dictionary-overlay";
+    overlay.className = "cs-log-overlay";
+
+    overlay.innerHTML = `
+        <div class="cs-log-window">
+            <div class="cs-log-header">
+                <div class="cs-log-title">📚 ${escapeHtml(csT(DICTIONARY_SECTION_TITLES[section]))}</div>
+                <div class="cs-log-subtitle">${csH("Your personal library — never sent to the AI.")}</div>
+                <div class="cs-log-filters">
+                    <input id="cs-dict-search" class="text_pole cs-log-select" type="text" placeholder="${csH("Search the dictionary…")}" style="flex:1;min-width:200px;" />
+                    <button class="cs-chip" id="cs-dict-close-btn" type="button">${csH("Close")}</button>
+                </div>
+            </div>
+            <div class="cs-log-body" id="cs-dict-body"></div>
+            <div class="cs-log-footer" id="cs-dict-summary"></div>
+        </div>
+    `;
+
+    document.body.appendChild(overlay);
+
+    const search = overlay.querySelector("#cs-dict-search");
+    const body = overlay.querySelector("#cs-dict-body");
+    const summary = overlay.querySelector("#cs-dict-summary");
+
+    const refresh = () => {
+        const all = dictionaryRead()[section] || [];
+        const matches = dictionarySearch(section, search?.value || "");
+
+        body.innerHTML = matches.length
+            ? matches.map(entry => {
+                const snippet = String(entry?.data?.description || "").trim();
+
+                return `
+                    <div class="cs-log-row cs-preset-row cs-dict-row">
+                        <span class="cs-log-main">
+                            <b>${escapeHtml(entry.name || "")}</b>
+                            ${snippet ? `<span class="cs-dict-snippet">${escapeHtml(snippet.slice(0, 90))}</span>` : ""}
+                        </span>
+                        <button class="cs-chip cs-chip-accent" type="button" data-dict-insert="${escapeHtml(entry.id)}">${csH("Insert")}</button>
+                        <button class="cs-chip" type="button" data-dict-delete="${escapeHtml(entry.id)}" title="${csH("Delete from the dictionary")}">🗑</button>
+                    </div>
+                `;
+            }).join("")
+            : `<div class="cs-dict-empty">${csH(all.length
+                ? "No matches."
+                : "The dictionary is empty — save entries from an editor with the 📖 button.")}</div>`;
+
+        summary.textContent = csT("{n} entries", { n: all.length });
+    };
+
+    refresh();
+    search?.addEventListener("input", refresh);
+    search?.focus();
+
+    overlay.querySelector("#cs-dict-close-btn")?.addEventListener("click", () => overlay.remove());
+    overlay.addEventListener("click", event => {
+        if (event.target === overlay) overlay.remove();
+    });
+
+    body.addEventListener("click", event => {
+        const insertButton = event.target.closest?.("[data-dict-insert]");
+        const deleteButton = event.target.closest?.("[data-dict-delete]");
+
+        if (insertButton) {
+            const entry = (dictionaryRead()[section] || [])
+                .find(item => item?.id === insertButton.dataset.dictInsert);
+
+            if (entry) {
+                apply(structuredClone(entry.data), entry.name);
+                csToast.success(csT("Inserted from the dictionary: {name}", { name: entry.name }));
+            }
+
+            return;
+        }
+
+        if (deleteButton) {
+            if (dictionaryRemoveEntry(section, deleteButton.dataset.dictDelete)) {
+                refresh();
+            }
+        }
+    });
+}
+
 /* ---- manual add/edit modal (sheet ⚡) -------------------------------- */
 
 function getLiveStateForEntity(character) {
@@ -4798,7 +5011,10 @@ function openEffectModal({ character = null, effect = null } = {}) {
                         ${isUserEntity(character) ? "{{user}}" : escapeHtml(character?.name || csT("character"))} · ${csH("buffs, debuffs, timed skills, conditions")}
                     </div>
                 </div>
-                <button id="cs-effect-modal-close" class="cs-icon-btn cs-close-icon" type="button">×</button>
+                <div class="cs-dict-header-actions">
+                    <button id="cs-effect-dict-btn" class="cs-icon-btn cs-dict-header-btn" type="button" title="${csH("Search the dictionary and fill this form")}">📚</button>
+                    <button id="cs-effect-modal-close" class="cs-icon-btn cs-close-icon" type="button">×</button>
+                </div>
             </div>
 
             <div class="cs-add-stat-content">
@@ -4847,6 +5063,7 @@ function openEffectModal({ character = null, effect = null } = {}) {
 
             <div class="cs-add-stat-footer">
                 <button id="cs-effect-save-btn" class="cs-chip cs-chip-accent" type="button">💾 ${csH("Save effect")}</button>
+                <button id="cs-effect-dict-save" class="cs-chip cs-chip-soft" type="button" title="${csH("Save the current form into the dictionary")}">📖 ${csH("Save to dictionary")}</button>
                 <button id="cs-effect-cancel-btn" class="cs-chip cs-chip-soft" type="button">${csH("Cancel")}</button>
             </div>
         </div>
@@ -4886,33 +5103,13 @@ function openEffectModal({ character = null, effect = null } = {}) {
 
     modal.querySelector("#cs-effect-add-stat-row")?.addEventListener("click", () => addStatRow());
 
-    modal.querySelector("#cs-effect-modal-close")?.addEventListener("click", () => modal.remove());
-    modal.querySelector("#cs-effect-cancel-btn")?.addEventListener("click", () => modal.remove());
-
-    modal.addEventListener("click", event => {
-        if (event.target === modal) modal.remove();
-    });
-
-    modal.querySelector("#cs-effect-save-btn")?.addEventListener("click", async () => {
+    /* One form reader shared by Save and Save-to-dictionary. */
+    const readEffectForm = () => {
         const name = modal.querySelector("#cs-effect-name")?.value.trim() || "";
-
-        if (!name) {
-            csToast.error("Effect name is required.");
-            return;
-        }
-
         const source = modal.querySelector("#cs-effect-source")?.value || "buff";
         const unit = modal.querySelector("#cs-effect-unit")?.value === "minutes" ? "minutes" : "turns";
-
         const durationRaw = modal.querySelector("#cs-effect-duration")?.value.trim() ?? "";
-        const duration = durationRaw === ""
-            ? null
-            : Math.floor(Number(durationRaw));
-
-        if (duration !== null && (!Number.isFinite(duration) || duration < 0)) {
-            csToast.error("Duration must be a non-negative integer or empty.");
-            return;
-        }
+        const duration = durationRaw === "" ? null : Math.floor(Number(durationRaw));
 
         const stats = {};
 
@@ -4925,7 +5122,86 @@ function openEffectModal({ character = null, effect = null } = {}) {
             }
         });
 
-        const description = modal.querySelector("#cs-effect-description")?.value || "";
+        return {
+            name,
+            source,
+            unit,
+            duration,
+            durationRaw,
+            stats,
+            description: modal.querySelector("#cs-effect-description")?.value || ""
+        };
+    };
+
+    /* Dictionary: pick an entry to fill the form. */
+    const applyDictionaryEffect = data => {
+        modal.querySelector("#cs-effect-name")?.focus();
+        modal.querySelector("#cs-effect-name").value = data?.name || "";
+        modal.querySelector("#cs-effect-source").value = ["buff", "debuff", "skill", "condition"].includes(data?.source)
+            ? data.source
+            : "condition";
+        modal.querySelector("#cs-effect-unit").value = data?.unit === "minutes" ? "minutes" : "turns";
+        modal.querySelector("#cs-effect-duration").value = data?.duration === null || data?.duration === undefined
+            ? ""
+            : String(data.duration);
+        modal.querySelector("#cs-effect-description").value = data?.description || "";
+
+        if (statOptions) {
+            rowsContainer.innerHTML = "";
+
+            const deltas = Object.entries(data?.stats || {})
+                .filter(([, delta]) => Number.isFinite(Number(delta)));
+
+            if (deltas.length) deltas.forEach(([statName, delta]) => addStatRow(statName, String(delta)));
+            else addStatRow();
+        }
+
+        document.getElementById("cs-dictionary-overlay")?.remove();
+    };
+
+    modal.querySelector("#cs-effect-dict-btn")?.addEventListener("click", () => {
+        openDictionaryPicker("effects", applyDictionaryEffect);
+    });
+
+    modal.querySelector("#cs-effect-dict-save")?.addEventListener("click", () => {
+        const form = readEffectForm();
+
+        if (!form.name) {
+            csToast.error("Effect name is required.");
+            return;
+        }
+
+        if (dictionaryAddEntry("effects", form.name, {
+            name: form.name,
+            source: form.source,
+            unit: form.unit,
+            duration: form.duration,
+            stats: form.stats,
+            description: form.description
+        })) {
+            csToast.success(csT("Saved to the dictionary: {name}", { name: form.name }));
+        }
+    });
+
+    modal.querySelector("#cs-effect-modal-close")?.addEventListener("click", () => modal.remove());
+    modal.querySelector("#cs-effect-cancel-btn")?.addEventListener("click", () => modal.remove());
+
+    modal.addEventListener("click", event => {
+        if (event.target === modal) modal.remove();
+    });
+
+    modal.querySelector("#cs-effect-save-btn")?.addEventListener("click", async () => {
+        const { name, source, unit, duration, durationRaw, stats, description } = readEffectForm();
+
+        if (!name) {
+            csToast.error("Effect name is required.");
+            return;
+        }
+
+        if (duration !== null && (!Number.isFinite(duration) || duration < 0)) {
+            csToast.error("Duration must be a non-negative integer or empty.");
+            return;
+        }
 
         const newEffect = {
             name,
@@ -18359,6 +18635,37 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
         addInventoryEditorRow(overlay);
     });
 
+    document.getElementById("cs-dict-skills")?.addEventListener("click", () => {
+        openDictionaryPicker("skills", data => {
+            const row = addSkillEditorRow(overlay);
+
+            row.querySelector(".cs-edit-skill-name").value = data?.name || "";
+            row.querySelector(".cs-edit-skill-description").value = data?.description || "";
+        });
+    });
+
+    document.getElementById("cs-dict-items")?.addEventListener("click", () => {
+        openDictionaryPicker("inventory", data => {
+            const row = addInventoryEditorRow(overlay);
+
+            row.querySelector(".cs-edit-item-name").value = data?.name || "";
+            row.querySelector(".cs-edit-item-quantity").value = String(
+                Number.isFinite(Number(data?.quantity)) && Number(data.quantity) > 0
+                    ? Math.floor(Number(data.quantity))
+                    : 1
+            );
+            row.querySelector(".cs-edit-item-description").value = data?.description || "";
+
+            const equippable = row.querySelector(".cs-edit-item-equippable");
+            const equipped = row.querySelector(".cs-edit-item-equipped");
+
+            if (equippable && data?.equippable) {
+                equippable.checked = true;
+                if (equipped) equipped.disabled = false;
+            }
+        });
+    });
+
     document.getElementById("cs-apply-all-mod-to-base")?.addEventListener("click", () => {
         const rows = overlay.querySelectorAll("#cs-edit-stats .cs-edit-stat-row");
         let foldedCount = 0;
@@ -18608,6 +18915,54 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
             const name = row.querySelector(".cs-edit-item-name")?.value.trim() || csT("this item");
             if (!await csConfirm(csT("Delete \"{name}\"?", { name }))) return;
             row.remove();
+        });
+    });
+
+    /* 📖 on already-rendered skill rows: save that row to the dictionary. */
+    overlay.querySelectorAll(".cs-dict-save-skill").forEach(button => {
+        button.addEventListener("click", () => {
+            const row = button.closest(".cs-edit-skill-row");
+            if (!row) return;
+
+            const name = row.querySelector(".cs-edit-skill-name")?.value.trim();
+
+            if (!name) {
+                csToast.error("Skill name is required.");
+                return;
+            }
+
+            if (dictionaryAddEntry("skills", name, {
+                name,
+                description: row.querySelector(".cs-edit-skill-description")?.value || ""
+            })) {
+                csToast.success(csT("Saved to the dictionary: {name}", { name }));
+            }
+        });
+    });
+
+    /* 📖 on already-rendered item rows: save that row to the dictionary. */
+    overlay.querySelectorAll(".cs-dict-save-item").forEach(button => {
+        button.addEventListener("click", () => {
+            const row = button.closest(".cs-edit-item-row");
+            if (!row) return;
+
+            const name = row.querySelector(".cs-edit-item-name")?.value.trim();
+
+            if (!name) {
+                csToast.error("Item name is required.");
+                return;
+            }
+
+            const quantity = Number(row.querySelector(".cs-edit-item-quantity")?.value);
+
+            if (dictionaryAddEntry("inventory", name, {
+                name,
+                description: row.querySelector(".cs-edit-item-description")?.value || "",
+                quantity: Number.isFinite(quantity) && quantity > 0 ? Math.floor(quantity) : 1,
+                equippable: Boolean(row.querySelector(".cs-edit-item-equippable")?.checked)
+            })) {
+                csToast.success(csT("Saved to the dictionary: {name}", { name }));
+            }
         });
     });
 
@@ -20865,6 +21220,31 @@ function readStatFromModal(modal, name, type) {
     };
 }
 
+/* Fill the stat modal from a dictionary entry: the definition drives the
+   type-specific block, the plain fields are set directly. */
+function applyDictionaryStatToModal(modal, stat) {
+    if (!stat || typeof stat !== "object") return;
+
+    modal.querySelector("#cs-stat-name")?.focus();
+    modal.querySelector("#cs-stat-name").value = stat.name || "";
+
+    const type = ["number", "text", "boolean", "choice"].includes(stat.type) ? stat.type : "number";
+    modal.querySelector("#cs-stat-type").value = type;
+
+    renderAddStatOptions(modal, type, { ...structuredClone(stat), mod: 0 });
+
+    modal.querySelector("#cs-stat-description").value = stat.description || "";
+    modal.querySelector("#cs-stat-group").value = stat.group || "";
+    modal.querySelector("#cs-stat-triggers").value = Array.isArray(stat.triggers)
+        ? JSON.stringify(stat.triggers, null, 2)
+        : "";
+    modal.querySelector("#cs-stat-synccustom").value = Array.isArray(stat.syncCustom)
+        ? stat.syncCustom.join(", ")
+        : "";
+
+    document.getElementById("cs-dictionary-overlay")?.remove();
+}
+
 function openStatModal({ mode = "add", stat = null, row = null, anchorRow = null, position = null } = {}) {
     document.getElementById("cs-stat-modal-overlay")?.remove();
 
@@ -20894,7 +21274,10 @@ function openStatModal({ mode = "add", stat = null, row = null, anchorRow = null
                         ${isEdit ? csH("Edit the complete stat definition.") : csH("Define a new persistent stat.")}
                     </div>
                 </div>
-                <button id="cs-stat-modal-close" class="cs-icon-btn cs-close-icon cs-modal-close" type="button" aria-label="${csH("Close")}">×</button>
+                <div class="cs-dict-header-actions">
+                    <button id="cs-stat-dict-btn" class="cs-icon-btn cs-dict-header-btn" type="button" title="${csH("Search the dictionary and fill this form")}">📚</button>
+                    <button id="cs-stat-modal-close" class="cs-icon-btn cs-close-icon cs-modal-close" type="button" aria-label="${csH("Close")}">×</button>
+                </div>
             </div>
 
             <div class="cs-add-stat-content">
@@ -20944,6 +21327,7 @@ function openStatModal({ mode = "add", stat = null, row = null, anchorRow = null
             </div>
 
             <div class="cs-add-stat-footer">
+                <button id="cs-stat-dict-save" class="cs-cancel-button" type="button" title="${csH("Save the current form into the dictionary")}">📖 ${csH("Save to dictionary")}</button>
                 <button id="cs-stat-modal-cancel" class="cs-cancel-button" type="button">${csH("Cancel")}</button>
                 <button id="cs-stat-modal-confirm" class="cs-save-button" type="button">${isEdit ? csH("Apply") : csH("Add Stat")}</button>
             </div>
@@ -20977,6 +21361,26 @@ function openStatModal({ mode = "add", stat = null, row = null, anchorRow = null
     });
 
     renderAddStatOptions(modal, current.type, current);
+
+    modal.querySelector("#cs-stat-dict-btn")?.addEventListener("click", () => {
+        openDictionaryPicker("stats", data => applyDictionaryStatToModal(modal, data));
+    });
+
+    modal.querySelector("#cs-stat-dict-save")?.addEventListener("click", () => {
+        const name = modal.querySelector("#cs-stat-name")?.value.trim();
+
+        if (!name) {
+            csToast.error("Stat name is required.");
+            return;
+        }
+
+        const type = typeSelect?.value || current.type;
+        const nextStat = readStatFromModal(modal, name, type);
+
+        if (nextStat && dictionaryAddEntry("stats", name, nextStat)) {
+            csToast.success(csT("Saved to the dictionary: {name}", { name }));
+        }
+    });
 
     modal.querySelector("#cs-stat-modal-close")?.addEventListener("click", () => modal.remove());
     modal.querySelector("#cs-stat-modal-cancel")?.addEventListener("click", () => modal.remove());
@@ -21840,6 +22244,13 @@ function renderSkillsEditor(state) {
                     ⤓
                 </button>
                 <button
+                    class="cs-dict-save-skill menu_button"
+                    type="button"
+                    title="${csH("Save this skill to the dictionary")}"
+                >
+                    📖
+                </button>
+                <button
                     class="cs-remove-skill menu_button"
                     type="button"
                     title="${csH("Delete skill")}"
@@ -21862,6 +22273,14 @@ function renderSkillsEditor(state) {
                 type="button"
             >
                 + ${csH("Add Skill")}
+            </button>
+            <button
+                id="cs-dict-skills"
+                class="cs-add-block-btn"
+                type="button"
+                title="${csH("Search the dictionary and add a skill")}"
+            >
+                📚 ${csH("Dictionary")}
             </button>
             <button
                 id="cs-clear-skills"
@@ -21919,6 +22338,13 @@ function addSkillEditorRow(overlay, anchorRow = null, position = null) {
                 ⤓
             </button>
             <button
+                class="cs-dict-save-skill menu_button"
+                type="button"
+                title="${csH("Save this skill to the dictionary")}"
+            >
+                📖
+            </button>
+            <button
                 class="cs-remove-skill menu_button"
                 type="button"
                 title="${csH("Delete skill")}"
@@ -21940,7 +22366,24 @@ function addSkillEditorRow(overlay, anchorRow = null, position = null) {
         if (await csConfirm(csT("Delete \"{name}\"?", { name }))) row.remove();
     });
 
+    row.querySelector(".cs-dict-save-skill")?.addEventListener("click", () => {
+        const name = row.querySelector(".cs-edit-skill-name")?.value.trim();
+
+        if (!name) {
+            csToast.error("Skill name is required.");
+            return;
+        }
+
+        if (dictionaryAddEntry("skills", name, {
+            name,
+            description: row.querySelector(".cs-edit-skill-description")?.value || ""
+        })) {
+            csToast.success(csT("Saved to the dictionary: {name}", { name }));
+        }
+    });
+
     row.querySelector(".cs-edit-skill-name")?.focus();
+    return row;
 }
 
 
@@ -22052,6 +22495,13 @@ function renderInventoryEditor(state) {
                     ⤓
                 </button>
                 <button
+                    class="cs-dict-save-item menu_button"
+                    type="button"
+                    title="${csH("Save this item to the dictionary")}"
+                >
+                    📖
+                </button>
+                <button
                     class="cs-remove-item menu_button"
                     type="button"
                     title="${csH("Delete item")}"
@@ -22074,6 +22524,14 @@ function renderInventoryEditor(state) {
                 type="button"
             >
                 + ${csH("Add Item")}
+            </button>
+            <button
+                id="cs-dict-items"
+                class="cs-add-block-btn"
+                type="button"
+                title="${csH("Search the dictionary and add an item")}"
+            >
+                📚 ${csH("Dictionary")}
             </button>
             <button
                 id="cs-clear-items"
@@ -22152,6 +22610,13 @@ function addInventoryEditorRow(overlay, anchorRow = null, position = null) {
                 ⤓
             </button>
             <button
+                class="cs-dict-save-item menu_button"
+                type="button"
+                title="${csH("Save this item to the dictionary")}"
+            >
+                📖
+            </button>
+            <button
                 class="cs-remove-item menu_button"
                 type="button"
                 title="${csH("Delete item")}"
@@ -22181,7 +22646,28 @@ function addInventoryEditorRow(overlay, anchorRow = null, position = null) {
         if (await csConfirm(csT("Delete \"{name}\"?", { name }))) row.remove();
     });
 
+    row.querySelector(".cs-dict-save-item")?.addEventListener("click", () => {
+        const name = row.querySelector(".cs-edit-item-name")?.value.trim();
+
+        if (!name) {
+            csToast.error("Item name is required.");
+            return;
+        }
+
+        const quantity = Number(row.querySelector(".cs-edit-item-quantity")?.value);
+
+        if (dictionaryAddEntry("inventory", name, {
+            name,
+            description: row.querySelector(".cs-edit-item-description")?.value || "",
+            quantity: Number.isFinite(quantity) && quantity > 0 ? Math.floor(quantity) : 1,
+            equippable: Boolean(row.querySelector(".cs-edit-item-equippable")?.checked)
+        })) {
+            csToast.success(csT("Saved to the dictionary: {name}", { name }));
+        }
+    });
+
     row.querySelector(".cs-edit-item-name")?.focus();
+    return row;
 }
 
 
