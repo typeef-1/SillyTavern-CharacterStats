@@ -4,6 +4,8 @@
 
 **Nhân vật của bạn biết nhớ. Câu chuyện của bạn tự ghi điểm.**
 
+> **Bản fork:** kho này là fork của [khangdh0202/SillyTavern-CharacterStats](https://github.com/khangdh0202/SillyTavern-CharacterStats) của tác giả **kdturtle**, do **typeef-1** duy trì. Mọi ghi công cho extension gốc thuộc về tác giả gốc.
+
 [🌐 English](README.md) | [🇻🇳 Tiếng Việt](README.vi.md) · [📖 Tài liệu đầy đủ (VI)](USER_GUIDE.vi.md) · [📖 Full Documentation (EN)](USER_GUIDE.md)
 
 <img src="docs/screenshots/character-sheet.webp" alt="Character State sheet with stat bars and game clock" width="720">
@@ -82,7 +84,7 @@ Mọi phiên bản: [CHANGELOG.vi.md](CHANGELOG.vi.md).
 **Cách 1 — cài thẳng từ SillyTavern (khuyên dùng):**
 
 1. Mở panel **Extensions** (icon puzzle) → bấm **Install extension**.
-2. Dán Git URL: `https://github.com/khangdh0202/SillyTavern-CharacterStats`
+2. Dán Git URL: `https://github.com/typeef-1/SillyTavern-CharacterStats` (bản fork; bản gốc là `https://github.com/khangdh0202/SillyTavern-CharacterStats`)
 3. Chọn **Install just for me** (cho riêng user này) hoặc **Install for all users** (dùng chung mọi tài khoản trên bản ST này).
 4. Mở bất kỳ chat nào — **nút sheet** hiện ra phía trên ô nhập tin. Xong: AI đọc trạng thái mỗi lượt và tự cập nhật.
 
@@ -104,7 +106,7 @@ Clone hoặc copy repo vào một trong hai thư mục extensions rồi reload S
 
 ## Thuộc một bộ extension
 
-Chạy độc lập được, và kết hợp được với các extension cùng tác giả:
+Chạy độc lập được, và kết hợp được với các extension cùng tác giả gốc (kdturtle):
 
 | Extension | Thêm gì |
 |---|---|
@@ -119,7 +121,7 @@ Chạy độc lập được, và kết hợp được với các extension cùn
 
 ## 🐞 Báo lỗi & hỗ trợ
 
-Gặp lỗi hoặc có câu hỏi? Mở issue tại **[GitHub Issues](https://github.com/khangdh0202/SillyTavern-CharacterStats/issues/new/choose)** và chọn *Bug report* hoặc *Question / idea* — form sẽ hỏi đủ thông tin cần thiết.
+Gặp lỗi hoặc có câu hỏi? Mở issue tại **[GitHub Issues](https://github.com/typeef-1/SillyTavern-CharacterStats/issues/new/choose)** và chọn *Bug report* hoặc *Question / idea* — form sẽ hỏi đủ thông tin cần thiết.
 
 Một báo lỗi tốt gồm:
 
@@ -133,12 +135,10 @@ Hãy xoá nội dung truyện riêng tư và API key trước khi đăng — iss
 
 ## ❤️ Ủng hộ
 
-Nếu Character State làm câu chuyện của bạn hay hơn, hãy cân nhắc ủng hộ:
+Nếu Character State làm câu chuyện của bạn hay hơn, hãy cân nhắc ủng hộ tác giả gốc, **kdturtle**:
 
-[![Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-ff5e5b)](https://ko-fi.com/kdturtle)
-
-hoặc bấm nút **💜 Sponsor** ở đầu trang repo (bật qua `.github/FUNDING.yml`).
+[![Ko-fi](https://img.shields.io/badge/Support%20the%20original%20author%20on-Ko--fi-ff5e5b)](https://ko-fi.com/kdturtle)
 
 ## License
 
-Phát hành theo [GNU General Public License v3.0 (GPL-3.0)](LICENSE) — tự do dùng, sửa, phân phối; mọi bản fork/phân phối phải mở source theo cùng license. © 2026 kdturtle.
+Phát hành theo [GNU General Public License v3.0 (GPL-3.0)](LICENSE) — tự do dùng, sửa, phân phối; mọi bản fork/phân phối phải mở source theo cùng license. © 2026 kdturtle; bản fork do typeef-1 duy trì.

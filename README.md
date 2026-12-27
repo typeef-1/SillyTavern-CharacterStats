@@ -4,6 +4,8 @@
 
 **Your characters remember. Your story keeps score.**
 
+> **Fork:** this repository is a fork of [khangdh0202/SillyTavern-CharacterStats](https://github.com/khangdh0202/SillyTavern-CharacterStats) by **kdturtle**, maintained by **typeef-1**. All credit for the original extension goes to its author.
+
 [🌐 English](README.md) | [🇻🇳 Tiếng Việt](README.vi.md) · [📖 Full Documentation (EN)](USER_GUIDE.md) · [📖 Tài liệu đầy đủ (VI)](USER_GUIDE.vi.md)
 
 <img src="docs/screenshots/character-sheet.webp" alt="Character State sheet with stat bars and game clock" width="720">
@@ -82,7 +84,7 @@ Every version: [CHANGELOG.md](CHANGELOG.md).
 **Option 1 — install from SillyTavern (recommended):**
 
 1. Open the **Extensions** panel (puzzle icon) → click **Install extension**.
-2. Paste the Git URL: `https://github.com/khangdh0202/SillyTavern-CharacterStats`
+2. Paste the Git URL: `https://github.com/typeef-1/SillyTavern-CharacterStats` (fork; the original is `https://github.com/khangdh0202/SillyTavern-CharacterStats`)
 3. Pick **Install just for me** (this user profile) or **Install for all users** (shared across accounts on this SillyTavern install).
 4. Open any chat — a **sheet button** appears above the message input box. Done: the AI reads the state every turn and keeps it updated.
 
@@ -104,7 +106,7 @@ Clone or copy the repository into an extensions folder, then reload SillyTavern 
 
 ## Part of a suite
 
-Works on its own, and also plugs into these companion extensions by the same author:
+Works on its own, and also plugs into these companion extensions by the original author (kdturtle):
 
 | Extension | What it adds |
 |---|---|
@@ -119,7 +121,7 @@ Works on its own, and also plugs into these companion extensions by the same aut
 
 ## 🐞 Bug reports & help
 
-Found a bug or have a question? Open an issue on **[GitHub Issues](https://github.com/khangdh0202/SillyTavern-CharacterStats/issues/new/choose)** and pick *Bug report* or *Question / idea* — the form asks for everything needed.
+Found a bug or have a question? Open an issue on **[GitHub Issues](https://github.com/typeef-1/SillyTavern-CharacterStats/issues/new/choose)** and pick *Bug report* or *Question / idea* — the form asks for everything needed.
 
 A good bug report includes:
 
@@ -133,12 +135,10 @@ Remove private story content and API keys before posting — issues are public.
 
 ## ❤️ Support
 
-If Character State makes your stories better, consider supporting the project:
+If Character State makes your stories better, consider supporting the original author, **kdturtle**:
 
-[![Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-ff5e5b)](https://ko-fi.com/kdturtle)
-
-or click the **💜 Sponsor** button at the top of this repository (enabled via `.github/FUNDING.yml`).
+[![Ko-fi](https://img.shields.io/badge/Support%20the%20original%20author%20on-Ko--fi-ff5e5b)](https://ko-fi.com/kdturtle)
 
 ## License
 
-Released under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE) — free to use, modify and redistribute; any fork or redistribution must stay open-source under the same license. © 2026 kdturtle.
+Released under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE) — free to use, modify and redistribute; any fork or redistribution must stay open-source under the same license. © 2026 kdturtle; fork maintained by typeef-1.

@@ -50,7 +50,7 @@ Có **2 lớp dữ liệu** — hiểu 2 lớp này là hiểu 90% cách extensi
 
 ## 2. Bắt đầu
 
-1. Cài: trong SillyTavern mở panel **Extensions** → bấm **Install extension**, dán `https://github.com/khangdh0202/SillyTavern-CharacterStats` và cài (cho riêng user này hoặc tất cả). Cách thủ công: copy repo vào `data/<user-handle>/extensions/` hoặc `public/scripts/extensions/third-party/`, rồi reload SillyTavern.
+1. Cài: trong SillyTavern mở panel **Extensions** → bấm **Install extension**, dán `https://github.com/typeef-1/SillyTavern-CharacterStats` và cài (cho riêng user này hoặc tất cả). Cách thủ công: copy repo vào `data/<user-handle>/extensions/` hoặc `public/scripts/extensions/third-party/`, rồi reload SillyTavern.
 2. Mở chat bất kỳ — nút sheet hiện phía trên ô nhập tin.
 3. Truyện mới? Mở sheet và chọn **Thiết lập câu chuyện** (tự gợi ý một lần trong chat chưa có sheet, lúc nào cũng có trong **Thế giới ▾**). Chọn thể loại, chọn sheet cho {{user}}, nhân vật và side NPC (hoặc giữ nguyên / bỏ qua), xem lại rồi bấm **Bắt đầu**. Chỉ ghi vào chat này: không đổi Character Card hay cài đặt nào, và có snapshot trước để hoàn tác.
 4. Hoặc, card chưa có sheet thì tự dựng bằng editor (**Sửa ▸ Sửa mặc định của card (chat mới)**) hoặc dùng AI Sheet Designer (mục 14).

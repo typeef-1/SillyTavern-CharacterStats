@@ -6,8 +6,8 @@
   "generate_interceptor": "characterStateGenerateInterceptor",
   "js": "index.js",
   "css": "style.css",
-  "author": "kdturtle",
+  "author": "typeef-1",
   "version": "3.7.2",
-  "homePage": "https://github.com/khangdh0202/SillyTavern-CharacterStats",
-  "description": "Persistent per-character stats, skills, inventory, effects, game clock, STATE_UPDATE protocol, user sheets, snapshots, stat history graphs and optional tool calling."
+  "homePage": "https://github.com/typeef-1/SillyTavern-CharacterStats",
+  "description": "Fork of the Character Stats / Character State extension by kdturtle (https://github.com/khangdh0202/SillyTavern-CharacterStats). Persistent per-character stats, skills, inventory, effects, game clock, STATE_UPDATE protocol, user sheets, snapshots, stat history graphs and optional tool calling."
 }

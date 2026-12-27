@@ -50,7 +50,7 @@ There are **two layers** of data, and understanding them explains 90% of how the
 
 ## 2. Getting started
 
-1. Install: in SillyTavern open the **Extensions** panel → click **Install extension**, paste `https://github.com/khangdh0202/SillyTavern-CharacterStats` and install (for this user or for all users). Manual alternative: copy the repo into `data/<user-handle>/extensions/` or `public/scripts/extensions/third-party/`, then reload SillyTavern.
+1. Install: in SillyTavern open the **Extensions** panel → click **Install extension**, paste `https://github.com/typeef-1/SillyTavern-CharacterStats` and install (for this user or for all users). Manual alternative: copy the repo into `data/<user-handle>/extensions/` or `public/scripts/extensions/third-party/`, then reload SillyTavern.
 2. Open any chat. A sheet button appears above the input box.
 3. New story? Open the sheet and pick **Story Setup** (offered once in a chat without sheets, always in **World ▾**). Choose a genre, choose which sheet {{user}}, the character(s) and the side NPCs get (or keep / skip), review, and press **Start**. It writes this chat only: no Character Card and no setting is changed, and a snapshot is taken first so you can undo it.
 4. Or, if your card has no sheet yet, build one in the editor (**Edit ▸ Edit the card defaults (new chats)**), or use the AI Sheet Designer (section 14).

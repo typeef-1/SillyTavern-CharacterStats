@@ -1,6 +1,8 @@
 /*
  * Character Stats / Character State — SillyTavern extension
  * Copyright (C) 2026 kdturtle
+ * Fork modifications Copyright (C) 2026 typeef-1
+ * Fork of https://github.com/khangdh0202/SillyTavern-CharacterStats
  * Licensed under the GNU General Public License v3.0 — see LICENSE.
  */
 import { CS_VI } from "./src/i18n-vi.js";
