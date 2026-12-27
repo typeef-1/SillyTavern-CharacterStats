@@ -561,6 +561,9 @@ export const CS_RU = {
     "{{user}} runtime": "Состояние {{user}}",
     "Preset name…": "Название пресета…",
     "Save current state": "Сохранить текущее состояние",
+    "Include effects": "Включить эффекты",
+    "Save active effects into the preset. Loading it with Replace restores them.":
+        "Сохранить активные эффекты в пресете. При загрузке способом «Заменить всё» они восстановятся.",
     "{n} preset(s) · shared across chats · cap {cap} · 💾 will OVERWRITE \"{name}\"":
         "Пресетов: {n} · общие для всех чатов · лимит {cap} · 💾 ПЕРЕЗАПИШЕТ \"{name}\"",
     "{n} preset(s) · shared across chats · cap {cap}": "Пресетов: {n} · общие для всех чатов · лимит {cap}",

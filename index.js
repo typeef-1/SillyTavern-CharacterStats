@@ -14147,6 +14147,86 @@ function buildCharacterSchema(character, runtimeState) {
     };
 }
 
+/* Effects saved in a preset are stored as relative durations (no chat
+   timestamps): a minute-based effect keeps how much time was left, and
+   loading the preset anchors it to the target chat's current clock. */
+function prepareSchemaEffectsForPreset(effects, context = SillyTavern.getContext()) {
+    const clock = getGameTime(context);
+    const normalized = normalizeEffects(structuredClone(Array.isArray(effects) ? effects : []));
+
+    return normalized.map(effect => {
+        const copy = structuredClone(effect);
+
+        if (copy.duration !== null && copy.unit === "minutes"
+            && clock && Number.isFinite(copy.expiresAt)) {
+            copy.duration = Math.max(0, Math.round(copy.expiresAt - clock.minutes));
+        }
+
+        delete copy.startedAt;
+        delete copy.expiresAt;
+        return copy;
+    });
+}
+
+function anchorRestoredEffects(effects, context = SillyTavern.getContext()) {
+    const normalized = normalizeEffects(structuredClone(Array.isArray(effects) ? effects : []));
+    if (!normalized.length) return [];
+
+    const clock = getGameTime(context);
+    const chatLength = Number(context?.chat?.length ?? 0);
+
+    return normalized.map(effect => {
+        const copy = structuredClone(effect);
+
+        if (copy.duration === null) {
+            delete copy.startedAt;
+            delete copy.expiresAt;
+            return copy;
+        }
+
+        if (copy.unit === "turns") {
+            copy.startedAt = chatLength;
+            copy.expiresAt = chatLength + copy.duration;
+        } else if (clock) {
+            copy.startedAt = clock.minutes;
+            copy.expiresAt = clock.minutes + copy.duration;
+        } else {
+            delete copy.startedAt;
+            delete copy.expiresAt;
+        }
+
+        return copy;
+    });
+}
+
+/* The preset-save checkbox decides whether active effects ride along in
+   the schema (runtimeState.effects). Older presets have no flag and keep
+   their previous behavior: effects are not applied when loaded. */
+function applyPresetEffectsChoice(schema, includeEffects, context = SillyTavern.getContext()) {
+    if (!schema || typeof schema !== "object") return schema;
+
+    const include = Boolean(includeEffects);
+    schema.includeEffects = include;
+
+    if (schema.runtimeState && typeof schema.runtimeState === "object") {
+        schema.runtimeState.effects = include
+            ? prepareSchemaEffectsForPreset(schema.runtimeState.effects, context)
+            : [];
+    }
+
+    if (schema.startingState && typeof schema.startingState === "object") {
+        delete schema.startingState.effects;
+    }
+
+    return schema;
+}
+
+function presetIncludedEffectCount(preset) {
+    const schema = preset?.schema;
+    if (schema?.includeEffects !== true) return 0;
+    return Array.isArray(schema.runtimeState?.effects) ? schema.runtimeState.effects.length : 0;
+}
+
 /*
  * Convert a flat stat schema (an array of { name, base, ... } entries, or
  * any other flat imported state) into the canonical Character Stats layout:
@@ -14317,6 +14397,7 @@ function parseCharacterSchema(text) {
                 : {},
             startingState,
             runtimeState,
+            includeEffects: parsed.includeEffects === true,
             typedStats: computeTypedStatMap(parsed.startingState?.stats ?? parsed.runtimeState?.stats)
         };
     }
@@ -14345,6 +14426,7 @@ function parseCharacterSchema(text) {
             character: {},
             startingState,
             runtimeState: imported,
+            includeEffects: false,
             typedStats: computeTypedStatMap(parsed.stats)
         };
     }
@@ -14929,6 +15011,10 @@ async function pasteCharacterSchema(character, mode = "replace", sourceText = nu
         runtimeStats[name] = definition;
     }
 
+    const restoredEffects = schema.includeEffects === true
+        ? anchorRestoredEffects(schema.runtimeState?.effects, context)
+        : [];
+
     const runtimeState = normalizeRuntimeState({
         stats: runtimeStats,
         custom: schema.runtimeState?.custom && typeof schema.runtimeState.custom === "object"
@@ -14936,7 +15022,8 @@ async function pasteCharacterSchema(character, mode = "replace", sourceText = nu
             : {},
         customText: schema.runtimeState?.customText ?? "",
         skills: Array.isArray(schema.runtimeState?.skills) ? structuredClone(schema.runtimeState.skills) : [],
-        inventory: Array.isArray(schema.runtimeState?.inventory) ? structuredClone(schema.runtimeState.inventory) : []
+        inventory: Array.isArray(schema.runtimeState?.inventory) ? structuredClone(schema.runtimeState.inventory) : [],
+        effects: restoredEffects
     });
 
     /* ---- persist (metadata + card), exactly as before ---------------- */
@@ -15916,6 +16003,10 @@ function presetRowsHtml(presets) {
 
     return sorted.map(preset => {
         const statCount = Object.keys(preset?.schema?.startingState?.stats || {}).length;
+        const effectCount = presetIncludedEffectCount(preset);
+        const effectLabel = effectCount
+            ? ` · ${csH(effectCount === 1 ? "{n} effect" : "{n} effects", { n: effectCount })}`
+            : "";
         const time = formatAuditTime(preset.ts);
 
         return `
@@ -15923,7 +16014,7 @@ function presetRowsHtml(presets) {
                 <span class="cs-log-main">
                     ${preset.pinned ? `<span title="${csH("Pinned to top")}">📌</span> ` : ""}
                     <b>${escapeHtml(preset.name || csT("Unnamed"))}</b>
-                    <span style="color:#8e93b9;"> · ${csH("{n} stats", { n: statCount })} · ${csH("saved {time}", { time })}</span>
+                    <span style="color:#8e93b9;"> · ${csH("{n} stats", { n: statCount })}${effectLabel} · ${csH("saved {time}", { time })}</span>
                 </span>
                 <button class="cs-chip${preset.pinned ? " cs-chip-accent" : " cs-chip-soft"}" type="button" data-preset-pin="${escapeHtml(preset.id)}" title="${preset.pinned ? csH("Unpin (back to time order)") : csH("Pin this preset to the top")}">📌</button>
                 <button class="cs-chip" type="button" data-preset-load="${escapeHtml(preset.id)}">${csH("Load")}</button>
@@ -16745,6 +16836,9 @@ async function openPresetManager(character) {
     overlay.id = "cs-presets-overlay";
     overlay.className = "cs-log-overlay";
 
+    const currentEffects = getCharacterState(character)?.effects;
+    const activeEffectCount = Array.isArray(currentEffects) ? currentEffects.length : 0;
+
     overlay.innerHTML = `
         <div class="cs-log-window">
             <div class="cs-log-header">
@@ -16752,6 +16846,10 @@ async function openPresetManager(character) {
                 <div class="cs-log-subtitle">${csH("Saved schemas (same format as ⋯ ▸ Copy schema) · stored in this browser")} · ${escapeHtml(isUser ? csT("{{user}} runtime") : (character.name || ""))}</div>
                 <div class="cs-log-filters">
                     <input id="cs-preset-name-input" class="text_pole cs-log-select" type="text" placeholder="${csH("Preset name…")}" style="flex:1;min-width:200px;" />
+                    <label class="cs-preset-effects-toggle" title="${csH("Save active effects into the preset. Loading it with Replace restores them.")}">
+                        <input id="cs-preset-include-effects" type="checkbox" checked />
+                        <span>${csH("Include effects")} (${activeEffectCount})</span>
+                    </label>
                     <button class="cs-chip cs-chip-accent" id="cs-preset-save-btn" type="button">💾 ${csH("Save current state")}</button>
                     <button class="cs-chip" id="cs-preset-close-btn" type="button">${csH("Close")}</button>
                 </div>
@@ -16833,6 +16931,12 @@ async function openPresetManager(character) {
                startingState so a later Load restores the full sheet. */
             schema.startingState = structuredClone(schema.runtimeState);
         }
+
+        applyPresetEffectsChoice(
+            schema,
+            Boolean(overlay.querySelector("#cs-preset-include-effects")?.checked),
+            context
+        );
 
         const statCount = Object.keys(schema.startingState.stats || {}).length;
 

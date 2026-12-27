@@ -2084,6 +2084,23 @@ details.cs-event-card[open] .cs-event-card-more i { transform: rotate(180deg); }
 }
 
 /* ===== v3.2 built-in genre presets (Stat Presets) ===== */
+.cs-preset-effects-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 4px;
+    font-size: 12px;
+    color: var(--cs-text);
+    cursor: pointer;
+    white-space: nowrap;
+}
+.cs-preset-effects-toggle input[type="checkbox"] {
+    width: auto !important;
+    min-width: 0;
+    flex: 0 0 auto;
+    margin: 0;
+    accent-color: #2dd4bf;
+}
 .cs-builtin-presets { margin: 4px 0 12px; }
 .cs-builtin-presets > summary { cursor: pointer; font-weight: 600; padding: 6px 2px; color: var(--cs-text); }
 .cs-builtin-presets-hint { font-weight: 400; font-size: 12px; color: var(--cs-muted); margin-left: 6px; }
