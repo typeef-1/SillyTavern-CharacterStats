@@ -5,8 +5,7 @@
  * Fork of https://github.com/khangdh0202/SillyTavern-CharacterStats
  * Licensed under the GNU General Public License v3.0 — see LICENSE.
  */
-import { CS_VI } from "./src/i18n-vi.js";
-import { CS_RU } from "./src/i18n-ru.js";
+import { csT, csH, csToast, getCsLanguage, setCsSettingsLanguage } from "./src/ui/i18n.js";
 import { BUILTIN_PRESET_VARIANTS, buildBuiltinPresetGenres } from "./src/builtin-presets.js";
 import { escapeHtml, formatNumber, formatPlainValue, levenshteinWithin2 } from "./src/text-utils.js";
 import { isPlainJsonObject, diffJsonTree, applyJsonTreeOps } from "./src/json-tree.js";
@@ -16,6 +15,14 @@ import { stripJsonFences, repairTruncatedJson, scanEmbeddedJsonRoot } from "./sr
 import { normalizeEffect, normalizeEffects, getActiveEffects, getEffectDeltaForStat, getEffectiveStatValue, getItemEffectMode } from "./src/effects.js";
 import { evaluateTriggerCondition } from "./src/triggers.js";
 import { buildSheetStatsFromPayload } from "./src/sheet-create.js";
+
+/* i18n (src/ui/i18n.js): the dictionary module resolves the language
+   through the extension settings — accessor injected here so the module
+   itself stays free of settings wiring. Runs lazily on first csT call. */
+setCsSettingsLanguage(() => {
+    const choice = getExtensionSettings().uiLanguage;
+    return choice === "en" || choice === "vi" || choice === "ru" ? choice : null;
+});
 
 const { eventSource, event_types } = SillyTavern.getContext();
 
@@ -24035,58 +24042,9 @@ let sheetRefreshQueued = false;
      input ask first, focus moves into a new overlay and Tab stays inside.
 ========================================================= */
 
-function getCsLanguage() {
-    try {
-        const choice = getExtensionSettings().uiLanguage;
-        if (choice === "en" || choice === "vi" || choice === "ru") return choice;
-    } catch {
-        /* settings unreadable — fall through to the ST locale */
-    }
-
-    try {
-        const locale = String(SillyTavern.getContext()?.getCurrentLocale?.() || globalThis.navigator?.language || "en").toLowerCase();
-        if (locale.startsWith("vi")) return "vi";
-        if (locale.startsWith("ru")) return "ru";
-        return "en";
-    } catch {
-        return "en";
-    }
-}
-
-/* csT("No stats match \"{q}\".", { q }) — vars are substituted AFTER the
-   lookup and are NOT escaped: escape at the HTML sink as usual. */
-function csT(text, vars = null) {
-    const language = getCsLanguage();
-    const dictionary = language === "ru" ? CS_RU : language === "vi" ? CS_VI : null;
-    let result = dictionary && Object.prototype.hasOwnProperty.call(dictionary, text)
-        ? dictionary[text]
-        : text;
-
-    if (vars) {
-        for (const [name, value] of Object.entries(vars)) {
-            result = result.replaceAll(`{${name}}`, () => String(value));
-        }
-    }
-
-    return result;
-}
-
-/* csH(): csT() for an HTML text / attribute sink — the WHOLE result
-   (template + vars) is escaped, so pass vars RAW. Keys whose English
-   source contains markup or entities use csT() at the sink instead. */
-function csH(text, vars = null) {
-    return escapeHtml(csT(text, vars));
-}
-
-/* v3.1: every toast goes through the dictionary (English text = key). */
-const csToast = Object.fromEntries(["success", "error", "warning", "info"].map(kind => [
-    kind,
-    (message, title, ...rest) => globalThis.toastr?.[kind]?.(
-        typeof message === "string" ? csT(message) : message,
-        typeof title === "string" ? csT(title) : title,
-        ...rest
-    )
-]));
+/* i18n lives in src/ui/i18n.js (csT / csH / csToast / getCsLanguage are
+   imported above); the language accessor is wired right after the
+   imports. */
 
 function csPopupApi() {
     const context = SillyTavern.getContext?.();
