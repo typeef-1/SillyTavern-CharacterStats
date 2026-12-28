@@ -6,6 +6,7 @@
  * Licensed under the GNU General Public License v3.0 — see LICENSE.
  */
 import { csT, csH, csToast, getCsLanguage, setCsSettingsLanguage } from "./src/ui/i18n.js";
+import { stateEventBus, STATE_EVENTS } from "./src/engine/state-event-bus.js";
 import { BUILTIN_PRESET_VARIANTS, buildBuiltinPresetGenres } from "./src/builtin-presets.js";
 import { escapeHtml, formatNumber, formatPlainValue, levenshteinWithin2 } from "./src/text-utils.js";
 import { isPlainJsonObject, diffJsonTree, applyJsonTreeOps } from "./src/json-tree.js";
@@ -6192,67 +6193,8 @@ function recordStatHistory(context, entityKey, state) {
     return changed;
 }
 
-/* =========================================================
-   EVENT BUS (MINIMAL SEED — formalized by A3)
-   The core never calls UI/presentation directly; it only mutates
-   state and emits structured results here. Subscribers must never
-   mutate state from inside a handler (read-only projection rule).
-========================================================= */
-
-function createEventBus() {
-    const listeners = new Map();
-
-    function on(event, handler) {
-        if (typeof handler !== "function") return () => {};
-
-        if (!listeners.has(event)) listeners.set(event, new Set());
-        listeners.get(event).add(handler);
-
-        return () => off(event, handler);
-    }
-
-    function off(event, handler) {
-        listeners.get(event)?.delete(handler);
-    }
-
-    function emit(event, payload) {
-        const set = listeners.get(event);
-        if (!set || !set.size) return;
-
-        for (const handler of [...set]) {
-            try {
-                handler(payload);
-            } catch (error) {
-                console.warn(
-                    `[Character State] Event handler failed for "${event}":`,
-                    error
-                );
-            }
-        }
-    }
-
-    return { on, off, emit, eventNames: () => [...STATE_EVENTS] };
-}
-
-const stateEventBus = createEventBus();
-
-/* Event vocabulary (A3). Subscribers are read-only projections — they
-   must never mutate runtime state from a handler. */
-const STATE_EVENTS = Object.freeze([
-    "state.updated",
-    "state.created",
-    "state.deleted",
-    "effect.added",
-    "effect.expired",
-    "effect.removed",
-    "entity.created",
-    "entity.updated",
-    "entity.removed",
-    "time.changed",
-    "snapshot.created",
-    "snapshot.restored",
-    "trigger.fired"
-]);
+/* The event bus and its vocabulary live in
+   src/engine/state-event-bus.js (imported above). */
 
 /* =========================================================
    CORE STATE ENGINE
