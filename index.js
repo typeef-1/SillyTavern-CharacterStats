@@ -1062,7 +1062,12 @@ function normalizeRuntimeState(state) {
     if (!Array.isArray(state.skills)) state.skills = [];
     if (!Array.isArray(state.inventory)) state.inventory = [];
     state.inventory = normalizeInventory(state.inventory);
-    state.inventoryBags = normalizeInventoryBags(state.inventoryBags, state.inventory);
+    /* v3.2: inventory sections ("bags") became GROUPS — tabs like the stat
+       groups, with a per-group "hidden from AI" eye. Old data migrates:
+       item.bag → item.group (normalizeInventoryItem) and the bags meta
+       moves into state.inventoryGroups. */
+    state.inventoryGroups = normalizeInventoryGroups(state.inventoryGroups ?? state.inventoryBags, state.inventory);
+    delete state.inventoryBags;
     state.effects = normalizeEffects(state.effects);
 
     const normalizedStats = {};
@@ -4411,53 +4416,78 @@ function openClockEditor() {
 /* =========================================================
    EFFECTS (UNIFIED TRANSIENT MODIFIER LAYER)
    Buffs, debuffs, equipped-item bonuses, timed skill effects and
-   non-numeric conditions all live in ONE list, completely separated
-   from the real stat data (base/mod are never touched by an effect).
+   non-numeric conditions all live in ONE list. Two orthogonal axes:
+
+   WHEN IT FIRES (application):
+   - "continuous": a live delta read while the effect is active; never
+                   writes into base/mod (src/effects.js).
+   - "once"      : the deltas are written ONCE into the current value
+                   (mod); `applied` remembers the real change so removal
+                   can optionally restore it.
+   - repeating   : (repeating: "turns"|"minutes") re-applies the deltas
+                   every assistant turn / every elapsed game minute,
+                   cumulative; may still carry a duration.
+
+   WHEN IT ENDS (unit + duration):
+   - duration null = active until removed (permanent).
+   - unit "turns"  : counted down one per assistant turn.
+   - unit "minutes": expires against the Game Clock; frozen while the
+                     clock is stale (no story time passed = nothing
+                     expires).
 
    state.effects[] entries:
      { id, name, source: buff|debuff|item|skill|condition,
        stats: { StatName: delta }, unit: "turns"|"minutes",
-       duration: N|null (null = lasts while its source stays active),
-       startedAt, expiresAt, description }
+       duration: N|null, startedAt, expiresAt, description,
+       application: "continuous"|"once",
+       repeating?: "turns"|"minutes", restoreOnRemove?, applied? }
 
-   - "turns"    : counted down by the extension on every assistant turn.
-   - "minutes"  : expires against the Game Clock; frozen while the clock
-                  is stale (no story time passed = nothing expires).
-   - item       : NOT stored in effects[] — equipped items expose their
-                  own effects and they are derived at read time, so
-                  unequipping instantly removes them.
+   - item       : passive bonuses are NOT stored in effects[] — equipped
+                  items expose their effects derived at read time, so
+                  unequipping instantly removes them; once/turn/minute
+                  item effects ARE materialized into effects[].
    - condition  : an effect without stat deltas (pure narrative status).
 ========================================================= */
 
 /* Shared remaining-time formatter for continuous and timed effects
    (ui = true returns the translated twin shown on the sheet). */
 function renderEffectRemainingBase(effect, context, ui = false) {
+    const repeatingLabel = effect.repeating === "turns"
+        ? (ui ? csT("every turn") : "every turn")
+        : effect.repeating === "minutes"
+            ? (ui ? csT("every minute") : "every minute")
+            : null;
+
     if (effect.duration === null) {
+        if (repeatingLabel) return repeatingLabel;
         return effect.source === "item"
             ? (ui ? csT("equipped") : "equipped")
             : (ui ? csT("permanent") : "permanent");
     }
 
+    let remaining;
+
     if (effect.unit === "minutes") {
         const clock = getGameTime(context);
-        if (!clock) return `${effect.duration}m`;
-        const left = Math.max(0, Number(effect.expiresAt ?? 0) - clock.minutes);
-        return ui ? csT("{time} left", { time: formatGameTime(left) }) : `${formatGameTime(left)} left`;
-    }
-
-    if (ui) {
-        return effect.duration === 1
+        if (!clock) {
+            remaining = `${effect.duration}m`;
+        } else {
+            const left = Math.max(0, Number(effect.expiresAt ?? 0) - clock.minutes);
+            remaining = ui ? csT("{time} left", { time: formatGameTime(left) }) : `${formatGameTime(left)} left`;
+        }
+    } else if (ui) {
+        remaining = effect.duration === 1
             ? csT("{n} turn", { n: effect.duration })
             : csT("{n} turns", { n: effect.duration });
+    } else {
+        remaining = `${effect.duration} turn${effect.duration === 1 ? "" : "s"}`;
     }
 
-    return `${effect.duration} turn${effect.duration === 1 ? "" : "s"}`;
+    return repeatingLabel ? `${repeatingLabel}, ${remaining}` : remaining;
 }
 
 function formatEffectRemaining(effect, context = SillyTavern.getContext()) {
-    if (effect.application === "once") {
-        if (effect.repeating === "turns") return "every turn";
-        if (effect.repeating === "minutes") return "every minute";
+    if (effect.application === "once" && !effect.repeating) {
         if (effect.duration === null) return "one-time";
         /* Timed one-time effect: applied once, lives out its clock, then
            disappears (restoring per restoreOnRemove). */
@@ -4470,9 +4500,7 @@ function formatEffectRemaining(effect, context = SillyTavern.getContext()) {
 /* UI twin of formatEffectRemaining (which also feeds the prompt and must
    stay English): same output in English, translated through csT. */
 function formatEffectRemainingUi(effect, context = SillyTavern.getContext()) {
-    if (effect.application === "once") {
-        if (effect.repeating === "turns") return csT("every turn");
-        if (effect.repeating === "minutes") return csT("every minute");
+    if (effect.application === "once" && !effect.repeating) {
         if (effect.duration === null) return csT("one-time");
         return `${csT("one-time")} · ${renderEffectRemainingBase(effect, context, true)}`;
     }
@@ -4488,24 +4516,39 @@ function addEffectToState(state, effect, context = SillyTavern.getContext()) {
     return added;
 }
 
-/* Apply one delta to a number stat's Base, clamped to its own limits.
-   Returns the change that actually happened (used for restore-on-remove). */
-function applyDeltaToStatBase(state, statName, rawDelta) {
+/* Apply one delta to a number stat's CURRENT value. The Base is the
+   author's untouched default; the visible value is eff = clamp(base+mod),
+   so once/repeating effect deltas go into Mod. Returns the change that
+   actually happened (used for restore-on-remove). */
+function applyDeltaToStatMod(state, statName, rawDelta) {
     const stat = state?.stats?.[statName];
     if (!stat || stat.type !== "number") return 0;
 
     const delta = Number(rawDelta);
     if (!Number.isFinite(delta) || delta === 0) return 0;
 
-    const oldBase = Number(stat.base || 0);
-    const nextBase = clampBaseToStatLimits(stat, oldBase + delta);
-    stat.base = nextBase;
-    return nextBase - oldBase;
+    const min = normalizeNumberOrNull(stat.min);
+    const max = normalizeNumberOrNull(stat.max);
+    /* 0/0 = the "unlimited" convention (no clamping). */
+    const unlimited = min !== null && max !== null && min === 0 && max === 0;
+    const clampEff = value => {
+        if (unlimited) return value;
+        if (min !== null && value < min) return min;
+        if (max !== null && value > max) return max;
+        return value;
+    };
+
+    const base = Number(stat.base || 0);
+    const oldEff = clampEff(base + Number(stat.mod || 0));
+    const newEff = clampEff(oldEff + delta);
+
+    stat.mod = newEff - base;
+    return newEff - oldEff;
 }
 
-/* One-time effects (and every repeat of a per-turn / per-minute item effect)
-   write their deltas straight into Base once; `effect.applied` remembers the
-   real amounts so removal can restore them when restoreOnRemove is on. */
+/* One-time effects (and every repeat of a per-turn / per-minute effect)
+   write their deltas into the current value once; `effect.applied` remembers
+   the real amounts so removal can restore them when restoreOnRemove is on. */
 function applyEffectDeltaOnce(state, effect) {
     if (!effect || effect.application !== "once" || !effect.stats) return;
 
@@ -4516,7 +4559,7 @@ function applyEffectDeltaOnce(state, effect) {
     if (!effect.applied || typeof effect.applied !== "object") effect.applied = {};
 
     for (const [statName, rawDelta] of Object.entries(effect.stats)) {
-        const actual = applyDeltaToStatBase(state, statName, Number(rawDelta) * stackCount);
+        const actual = applyDeltaToStatMod(state, statName, Number(rawDelta) * stackCount);
         if (actual !== 0) {
             effect.applied[statName] = Number(effect.applied[statName] || 0) + actual;
         }
@@ -4533,7 +4576,7 @@ function revertOnceEffect(state, effect, { force = false } = {}) {
     for (const [statName, rawDelta] of Object.entries(applied)) {
         const value = Number(rawDelta);
         if (!Number.isFinite(value) || value === 0) continue;
-        applyDeltaToStatBase(state, statName, -value);
+        applyDeltaToStatMod(state, statName, -value);
     }
 
     effect.applied = {};
@@ -4627,7 +4670,17 @@ function addEffectToStateCore(state, effect, context = SillyTavern.getContext())
         }
     }
 
-    if (normalized.application === "once") applyEffectDeltaOnce(state, normalized);
+    /* Anchor a per-minute repeating effect to the clock it was born under
+       (a stale clock defers anchoring to the first fresh reading). */
+    if (normalized.repeating === "minutes" && !Number.isFinite(normalized.nextTickAt)) {
+        const clock = getGameTime(context);
+        if (clock && !clock.stale) normalized.nextTickAt = clock.minutes;
+    }
+
+    /* A repeating effect fires on its OWN schedule (next turn / next game
+       minute) — creation itself applies nothing, same rule as materialized
+       item effects. */
+    if (normalized.application === "once" && !normalized.repeating) applyEffectDeltaOnce(state, normalized);
 
     return normalized;
 }
@@ -4736,42 +4789,30 @@ function runEffectExpiry(context, messageIndex, { turns = true, dirty = null } =
         const kept = [];
 
         for (const effect of rawState.effects) {
-            /* Repeating item effects: stay tied to their equipped item and
-               apply their deltas once per assistant turn / per elapsed game
-               minute (cumulative, remembered in `applied`). */
+            /* Repeating effects (application "turn"/"minute" — regular
+               effects or materialized from an equipped item): fire their
+               deltas once per assistant turn / per elapsed game minute,
+               cumulative, remembered in `applied`. Ticking is independent
+               from the duration check below — a repeating effect may still
+               carry a duration (empty = repeats until removed). */
             if (effect.repeating === "turns" || effect.repeating === "minutes") {
                 if (effect.repeating === "turns") {
-                    if (!turns || freshToolEffectIds.has(effect.id)) {
-                        kept.push(effect);
-                        continue;
+                    if (turns && !freshToolEffectIds.has(effect.id)) {
+                        touch();
+                        applyEffectDeltaOnce(rawState, effect);
+                        tickedThisEntity = true;
+                        if (dirty) dirty.value = true;
                     }
-
-                    touch();
-                    applyEffectDeltaOnce(rawState, effect);
-                    tickedThisEntity = true;
-                    if (dirty) dirty.value = true;
-                    kept.push(effect);
-                    continue;
-                }
-
-                if (!clock) {
-                    kept.push(effect);
-                    continue;
-                }
-
-                if (!Number.isFinite(effect.nextTickAt)) {
-                    if (clock.stale) {
-                        kept.push(effect);
-                        continue;
+                } else if (!clock) {
+                    /* no clock yet: nothing to tick against */
+                } else if (!Number.isFinite(effect.nextTickAt)) {
+                    /* anchor to the next FRESH clock reading only — a
+                       stale value is a guess (same rule as expiry) */
+                    if (!clock.stale) {
+                        touch();
+                        effect.nextTickAt = clock.minutes;
                     }
-
-                    touch();
-                    effect.nextTickAt = clock.minutes;
-                    kept.push(effect);
-                    continue;
-                }
-
-                if (clock.minutes >= effect.nextTickAt) {
+                } else if (clock.minutes >= effect.nextTickAt) {
                     touch();
                     const elapsed = clock.minutes - effect.nextTickAt;
 
@@ -4791,7 +4832,7 @@ function runEffectExpiry(context, messageIndex, { turns = true, dirty = null } =
                             if (!effect.applied || typeof effect.applied !== "object") effect.applied = {};
 
                             for (const [statName, rawDelta] of Object.entries(effect.stats || {})) {
-                                const actual = applyDeltaToStatBase(
+                                const actual = applyDeltaToStatMod(
                                     rawState,
                                     statName,
                                     Number(rawDelta) * stackCount * (elapsed - stepwise)
@@ -4805,9 +4846,7 @@ function runEffectExpiry(context, messageIndex, { turns = true, dirty = null } =
                         effect.nextTickAt += elapsed;
                     }
                 }
-
-                kept.push(effect);
-                continue;
+                /* fall through to the shared duration expiry */
             }
 
             if (effect.duration === null) {
@@ -5341,6 +5380,14 @@ function openEffectModal({ character = null, effect = null } = {}) {
         .filter(([, stat]) => stat?.type === "number")
         .sort(([a], [b]) => a.localeCompare(b));
 
+    /* v3.2: two orthogonal settings — WHEN it fires (application) and WHEN
+       it ends (duration, empty = never). Old data maps back onto the four
+       application choices. */
+    const appMode = effect?.repeating === "turns" ? "turn"
+        : effect?.repeating === "minutes" ? "minute"
+        : effect?.application === "once" ? "once"
+        : "continuous";
+
     const modal = document.createElement("div");
     modal.id = "cs-effect-modal-overlay";
 
@@ -5389,28 +5436,30 @@ function openEffectModal({ character = null, effect = null } = {}) {
 
                 <div class="cs-form-grid">
                     <div class="cs-form-group">
-                        <label>${csH("Unit")}</label>
-                        <select id="cs-effect-unit" class="text_pole">
-                            <option value="turns" ${effect?.application !== "once" && effect?.unit !== "minutes" ? "selected" : ""}>${csH("Turns (assistant messages)")}</option>
-                            <option value="minutes" ${effect?.application !== "once" && effect?.unit === "minutes" ? "selected" : ""}>${csH("Game minutes (Game Clock)")}</option>
-                            <option value="once" ${effect?.application === "once" ? "selected" : ""}>${csH("One-time (applies once)")}</option>
+                        <label>${csH("How it applies")}</label>
+                        <select id="cs-effect-application" class="text_pole">
+                            <option value="continuous" ${appMode === "continuous" ? "selected" : ""}>${csH("Constant while active")}</option>
+                            <option value="once" ${appMode === "once" ? "selected" : ""}>${csH("Once")}</option>
+                            <option value="turn" ${appMode === "turn" ? "selected" : ""}>${csH("Every turn")}</option>
+                            <option value="minute" ${appMode === "minute" ? "selected" : ""}>${csH("Every game minute")}</option>
                         </select>
                     </div>
                     <div class="cs-form-group" id="cs-effect-duration-group">
-                        <label id="cs-effect-duration-label">${csH("Duration (empty = permanent)")}</label>
-                        <input id="cs-effect-duration" class="text_pole" type="number" min="0" value="${escapeHtml(effect?.duration ?? "")}" placeholder="3" />
-                        <select id="cs-effect-once-unit" class="text_pole" style="display:none;margin-top:6px;">
-                            <option value="turns" ${effect?.unit !== "minutes" ? "selected" : ""}>${csH("Turns (assistant messages)")}</option>
-                            <option value="minutes" ${effect?.unit === "minutes" ? "selected" : ""}>${csH("Game minutes (Game Clock)")}</option>
-                        </select>
+                        <label id="cs-effect-duration-label">${csH("Ends after (empty = never)")}</label>
+                        <div class="cs-effect-duration-row">
+                            <input id="cs-effect-duration" class="text_pole" type="number" min="0" value="${escapeHtml(effect?.duration ?? "")}" placeholder="${csH("never")}" />
+                            <select id="cs-effect-duration-unit" class="text_pole">
+                                <option value="turns" ${effect?.unit !== "minutes" ? "selected" : ""}>${csH("Turns (assistant messages)")}</option>
+                                <option value="minutes" ${effect?.unit === "minutes" ? "selected" : ""}>${csH("Game minutes (Game Clock)")}</option>
+                            </select>
+                        </div>
                     </div>
                 </div>
 
-                <div class="cs-form-group" id="cs-effect-restore-group" style="${effect?.application === "once" ? "" : "display:none"}">
-                    <label>${csH("One-time effect")}</label>
+                <div class="cs-form-group" id="cs-effect-restore-group" style="${appMode === "continuous" ? "display:none" : ""}">
                     <label class="cs-equipped-row">
                         <input id="cs-effect-restore" type="checkbox" ${effect?.restoreOnRemove !== false ? "checked" : ""} />
-                        <span>${csH("Restore stat when the effect is removed")}</span>
+                        <span>${csH("Restore the changes when the effect ends or is removed")}</span>
                     </label>
                 </div>
 
@@ -5462,42 +5511,31 @@ function openEffectModal({ character = null, effect = null } = {}) {
 
     modal.querySelector("#cs-effect-add-stat-row")?.addEventListener("click", () => addStatRow());
 
-    const unitSelect = modal.querySelector("#cs-effect-unit");
-    const durationGroup = modal.querySelector("#cs-effect-duration-group");
+    const applicationSelect = modal.querySelector("#cs-effect-application");
     const durationInput = modal.querySelector("#cs-effect-duration");
-    const durationLabel = modal.querySelector("#cs-effect-duration-label");
-    const onceUnitSelect = modal.querySelector("#cs-effect-once-unit");
+    const durationUnitSelect = modal.querySelector("#cs-effect-duration-unit");
     const restoreGroup = modal.querySelector("#cs-effect-restore-group");
     const restoreInput = modal.querySelector("#cs-effect-restore");
 
     const updateEffectModeUi = () => {
-        const isOnce = unitSelect?.value === "once";
-        /* A one-time effect may also be timed: it applies its deltas once
-           immediately, lives for the given turns/minutes, then disappears
-           (restoring per the checkbox). Empty duration = stays until
-           removed. */
-        if (durationGroup) durationGroup.style.display = "";
-        if (restoreGroup) restoreGroup.style.display = isOnce ? "" : "none";
-        if (onceUnitSelect) onceUnitSelect.style.display = isOnce ? "" : "none";
-        if (durationLabel) {
-            durationLabel.textContent = isOnce
-                ? csH("Lives for (empty = until removed)")
-                : csH("Duration (empty = permanent)");
-        }
+        /* Only the delta-writing modes (once / every turn / every minute)
+           can restore their changes on removal. */
+        if (restoreGroup) restoreGroup.style.display = applicationSelect?.value === "continuous" ? "none" : "";
     };
 
-    unitSelect?.addEventListener("change", updateEffectModeUi);
+    applicationSelect?.addEventListener("change", updateEffectModeUi);
     updateEffectModeUi();
 
     /* One form reader shared by Save and Save-to-dictionary. */
     const readEffectForm = () => {
         const name = modal.querySelector("#cs-effect-name")?.value.trim() || "";
         const source = modal.querySelector("#cs-effect-source")?.value || "buff";
-        const unitValue = unitSelect?.value === "minutes" ? "minutes" : unitSelect?.value === "once" ? "once" : "turns";
-        const application = unitValue === "once" ? "once" : "continuous";
-        const unit = application === "once"
-            ? (onceUnitSelect?.value === "minutes" ? "minutes" : "turns")
-            : (unitValue === "minutes" ? "minutes" : "turns");
+        const applicationValue = applicationSelect?.value || "continuous";
+        const application = applicationValue === "continuous" ? "continuous" : "once";
+        const repeating = applicationValue === "turn" ? "turns"
+            : applicationValue === "minute" ? "minutes"
+            : null;
+        const unit = durationUnitSelect?.value === "minutes" ? "minutes" : "turns";
         const durationRaw = durationInput?.value.trim() ?? "";
         const duration = durationRaw === "" ? null : Math.floor(Number(durationRaw));
 
@@ -5519,6 +5557,7 @@ function openEffectModal({ character = null, effect = null } = {}) {
             duration,
             durationRaw,
             application,
+            ...(repeating ? { repeating } : {}),
             restoreOnRemove: restoreInput ? Boolean(restoreInput.checked) : true,
             stats,
             description: modal.querySelector("#cs-effect-description")?.value || ""
@@ -5532,13 +5571,15 @@ function openEffectModal({ character = null, effect = null } = {}) {
         modal.querySelector("#cs-effect-source").value = ["buff", "debuff", "skill", "condition"].includes(data?.source)
             ? data.source
             : "condition";
-        modal.querySelector("#cs-effect-unit").value = data?.application === "once"
-            ? "once"
-            : data?.unit === "minutes" ? "minutes" : "turns";
+        modal.querySelector("#cs-effect-application").value =
+            data?.repeating === "turns" || data?.application === "turn" ? "turn"
+            : data?.repeating === "minutes" || data?.application === "minute" ? "minute"
+            : data?.application === "once" ? "once"
+            : "continuous";
         modal.querySelector("#cs-effect-duration").value = data?.duration === null || data?.duration === undefined
             ? ""
             : String(data.duration);
-        if (onceUnitSelect) onceUnitSelect.value = data?.unit === "minutes" ? "minutes" : "turns";
+        if (durationUnitSelect) durationUnitSelect.value = data?.unit === "minutes" ? "minutes" : "turns";
         if (restoreInput) restoreInput.checked = data?.restoreOnRemove !== false;
         updateEffectModeUi();
         modal.querySelector("#cs-effect-description").value = data?.description || "";
@@ -5574,6 +5615,7 @@ function openEffectModal({ character = null, effect = null } = {}) {
             unit: form.unit,
             duration: form.duration,
             application: form.application,
+            ...(form.repeating ? { repeating: form.repeating } : {}),
             ...(form.application === "once" ? { restoreOnRemove: form.restoreOnRemove } : {}),
             stats: form.stats,
             description: form.description
@@ -5590,7 +5632,7 @@ function openEffectModal({ character = null, effect = null } = {}) {
     });
 
     modal.querySelector("#cs-effect-save-btn")?.addEventListener("click", async () => {
-        const { name, source, unit, duration, durationRaw, stats, description, application, restoreOnRemove } = readEffectForm();
+        const { name, source, unit, duration, durationRaw, stats, description, application, repeating, restoreOnRemove } = readEffectForm();
 
         if (!name) {
             csToast.error("Effect name is required.");
@@ -5608,6 +5650,7 @@ function openEffectModal({ character = null, effect = null } = {}) {
             unit,
             duration,
             application,
+            ...(repeating ? { repeating } : {}),
             ...(application === "once" ? { restoreOnRemove } : {}),
             stats,
             description
@@ -5642,19 +5685,25 @@ function openEffectModal({ character = null, effect = null } = {}) {
             /* v3.1.1 U1: the form edits only some fields — keep the rest
                (stack, priority, tags, conditions …) and keep the running
                timer unless its duration or unit was changed. */
-            const timingKept = Boolean(previous) && previous.unit === unit && previous.duration === duration;
+            const timingKept = Boolean(previous)
+                && previous.unit === unit
+                && previous.duration === duration
+                && (previous.repeating || null) === (repeating || null);
             const merged = previous ? { ...structuredClone(previous), ...newEffect } : newEffect;
             if (!timingKept) {
                 delete merged.startedAt;
                 delete merged.expiresAt;
+                delete merged.nextTickAt;
             }
+            /* an edited effect that no longer repeats must drop the flag */
+            if (!repeating) delete merged.repeating;
             delete merged.applied;
             /* Keep the user's restore choice for one-time effects; drop
                the stale flag when the effect is no longer one-time. */
             if (application !== "once") delete merged.restoreOnRemove;
 
             /* Editing a one-time effect rewinds its old applied deltas first
-               so the edited definition is applied from a clean Base. */
+               so the edited definition is applied from a clean value. */
             if (previous?.application === "once") revertOnceEffect(liveState, previous, { force: true });
 
             if (index >= 0) liveState.effects.splice(index, 1);
@@ -5755,7 +5804,7 @@ function renderActiveEffectsLines(state, context = SillyTavern.getContext(), { p
         }
 
         if (effect.repeating) {
-            parts.push(`repeats automatically ${effect.repeating === "minutes" ? "every game minute" : "every turn"} while the item is equipped — already included in the stat values`);
+            parts.push(`repeats automatically ${effect.repeating === "minutes" ? "every game minute" : "every turn"} — already included in the stat values`);
         }
 
         if (Array.isArray(effect.tags) && effect.tags.length) {
@@ -7286,13 +7335,13 @@ function computeStatePatch(state, update, opts = {}) {
     ========================================================= */
 
     if (Array.isArray(update.inventory)) {
-        /* Whole-list replace from the AI: strip user-owned bag/permission
+        /* Whole-list replace from the AI: strip user-owned group/permission
            fields from the payload and keep them from matching existing
            items so the model can never move or unlock them. */
         state.inventory = normalizeInventory(
             update.inventory.map(item => {
                 const copy = { ...item };
-                delete copy.bag;
+                delete copy.group;
                 delete copy.aiCanEquip;
                 delete copy.aiCanUnequip;
                 return copy;
@@ -7337,21 +7386,21 @@ function computeStatePatch(state, update, opts = {}) {
             }
         } else {
             if (inventoryOps.clear === true) {
-                /* AI clear wipes only the visible inventory; hidden-bag
+                /* AI clear wipes only the visible inventory; hidden-group
                    items are user-owned storage and stay. */
-                state.inventory = state.inventory.filter(item => isItemBagHidden(state, item));
+                state.inventory = state.inventory.filter(item => isItemGroupHidden(state, item));
             }
 
             if (Array.isArray(inventoryOps.set)) {
                 state.inventory = normalizeInventory([
                     ...inventoryOps.set.map(item => {
                         const copy = { ...item };
-                        delete copy.bag;
+                        delete copy.group;
                         delete copy.aiCanEquip;
                         delete copy.aiCanUnequip;
                         return copy;
                     }),
-                    ...state.inventory.filter(item => isItemBagHidden(state, item))
+                    ...state.inventory.filter(item => isItemGroupHidden(state, item))
                 ]);
             }
 
@@ -7801,8 +7850,8 @@ function removeSkillFromState(state, target) {
 
 function addInventoryItem(state, item, { ai = false } = {}) {
     if (ai) {
-        /* Bag assignment and AI-permission flags are user-owned. */
-        delete item?.bag;
+        /* Group assignment and AI-permission flags are user-owned. */
+        delete item?.group;
         delete item?.aiCanEquip;
         delete item?.aiCanUnequip;
     }
@@ -7858,7 +7907,7 @@ function updateInventoryItem(state, item, { ai = false } = {}) {
     }
 
     if (ai) {
-        delete item.bag;
+        delete item.group;
         delete item.aiCanEquip;
         delete item.aiCanUnequip;
     }
@@ -7877,7 +7926,7 @@ function updateInventoryItem(state, item, { ai = false } = {}) {
 
     const current = state.inventory[index];
 
-    if (ai && isItemBagHidden(state, current)) {
+    if (ai && isItemGroupHidden(state, current)) {
         reportOperationRejection(`item update skipped: "${targetName}" is in a hidden inventory the AI cannot see.`);
         return;
     }
@@ -7935,7 +7984,7 @@ function updateInventoryItem(state, item, { ai = false } = {}) {
 
 function removeInventoryItem(state, target, { ai = false } = {}) {
     if (ai) {
-        delete target?.bag;
+        delete target?.group;
         delete target?.aiCanEquip;
         delete target?.aiCanUnequip;
     }
@@ -7959,7 +8008,7 @@ function removeInventoryItem(state, target, { ai = false } = {}) {
         return;
     }
 
-    if (ai && isItemBagHidden(state, state.inventory[index])) {
+    if (ai && isItemGroupHidden(state, state.inventory[index])) {
         reportOperationRejection(`item remove skipped: "${name}" is in a hidden inventory the AI cannot see.`);
         return;
     }
@@ -7986,52 +8035,52 @@ function removeInventoryItem(state, target, { ai = false } = {}) {
 }
 
 /* =========================================================
-   INVENTORY SECTIONS ("bags") + AI equip permissions
-   state.inventoryBags = { [bagName]: { hidden: boolean } }.
-   "" (default inventory) is always visible. A HIDDEN bag is invisible
+   INVENTORY GROUPS (TABS) + AI equip permissions
+   state.inventoryGroups = { [groupName]: { hidden: boolean } }.
+   "" (default inventory) is always visible. A HIDDEN group is invisible
    to the model: its items never enter prompts and AI updates targeting
-   them are rejected as "not found" — the bag is user-owned storage.
-   The AI can never create, rename, hide or fill bags.
+   them are rejected as "not found" — the group is user-owned storage.
+   The AI can never create, rename, hide or fill groups.
 ========================================================= */
 
-function normalizeInventoryBags(rawBags, inventory = []) {
-    const bags = rawBags && typeof rawBags === "object" && !Array.isArray(rawBags)
-        ? rawBags
+function normalizeInventoryGroups(rawGroups, inventory = []) {
+    const groups = rawGroups && typeof rawGroups === "object" && !Array.isArray(rawGroups)
+        ? rawGroups
         : {};
 
     const result = {};
     const names = new Set([
-        ...Object.keys(bags),
-        ...(Array.isArray(inventory) ? inventory.map(item => String(item?.bag || "").trim()).filter(Boolean) : [])
+        ...Object.keys(groups),
+        ...(Array.isArray(inventory) ? inventory.map(item => String(item?.group || item?.bag || "").trim()).filter(Boolean) : [])
     ]);
 
     for (const name of names) {
         if (!name) continue;
-        result[name] = { hidden: bags[name]?.hidden === true };
+        result[name] = { hidden: groups[name]?.hidden === true };
     }
 
     return result;
 }
 
-function isItemBagHidden(state, item) {
-    const bag = String(item?.bag || "").trim();
-    if (!bag) return false;
-    return state?.inventoryBags?.[bag]?.hidden === true;
+function isItemGroupHidden(state, item) {
+    const group = String(item?.group || "").trim();
+    if (!group) return false;
+    return state?.inventoryGroups?.[group]?.hidden === true;
 }
 
-/* Inventory as the model sees it: hidden-bag items excluded. Used by
+/* Inventory as the model sees it: hidden-group items excluded. Used by
    prompts and state_get; the real state (UI, mechanics) keeps them. */
 function getPromptVisibleInventory(state) {
     return (Array.isArray(state?.inventory) ? state.inventory : [])
-        .filter(item => !isItemBagHidden(state, item));
+        .filter(item => !isItemGroupHidden(state, item));
 }
 
 /* Active effects as the model sees them: effects contributed by items
-   in hidden bags are hidden too (the item must not leak). */
+   in hidden groups are hidden too (the item must not leak). */
 function getPromptVisibleActiveEffects(state) {
     const hiddenItemNames = new Set(
         (Array.isArray(state?.inventory) ? state.inventory : [])
-            .filter(item => isItemBagHidden(state, item))
+            .filter(item => isItemGroupHidden(state, item))
             .map(item => item.name)
     );
 
@@ -11978,7 +12027,7 @@ function renderGroupMemberSummaryLine(member, state, status = "active") {
     }
 
     const skillCount = Array.isArray(state?.skills) ? state.skills.length : 0;
-    /* Summary counts stay model-facing: hidden-bag items never counted. */
+    /* Summary counts stay model-facing: hidden-group items never counted. */
     const itemCount = getPromptVisibleInventory(state).length;
     const effectCount = getPromptVisibleActiveEffects(state).length;
 
@@ -12304,9 +12353,12 @@ function renderCharacterStateBlock(character, state, isCurrentCharacter, skipSta
             "EFFECTS EXAMPLES (buffs, debuffs, timed skills, conditions):",
             '<STATE_UPDATE>{"character":"Bruno","effects":{"add":[{"name":"Bleeding","source":"debuff","stats":{"HP":-2},"unit":"turns","duration":3}]}}</STATE_UPDATE>',
             '<STATE_UPDATE>{"character":"Bruno","effects":{"add":[{"name":"Bound","source":"condition","unit":"minutes","duration":30,"description":"Tied up with vines."}],"remove":["Bleeding"]}}</STATE_UPDATE>',
-            'ONE-TIME effects ("application":"once") apply their stat deltas ONCE immediately (a thorn in the finger removes 5 HP once) instead of being a live modifier; "restoreOnRemove":true (default) gives the change back when the effect is removed or expires, false keeps it:',
+            'EFFECT APPLICATION ("application") — when its stat deltas fire: omitted or "continuous" = a live modifier while the effect is active; "once" = applied ONCE immediately to the current value (a thorn in the finger removes 5 HP once); "turn" = re-applied every assistant turn; "minute" = re-applied every elapsed game minute (cumulative drains like Hunger or Exhaustion).',
+            'EFFECT DURATION ("duration" + "unit") — when the effect ends: {"duration":3,"unit":"turns"} = ends after 3 assistant turns; {"duration":30,"unit":"minutes"} = ends after 30 game minutes; duration omitted or null = active until removed. Duration is independent of application: a per-minute drain may run forever, a one-time wound may heal after 60 minutes.',
+            'For "once" / "turn" / "minute" effects "restoreOnRemove":true (default) gives the applied changes back when the effect is removed or expires; false keeps them.',
             '<STATE_UPDATE>{"character":"Bruno","effects":{"add":[{"name":"Thorn in finger","source":"debuff","stats":{"HP":-5},"application":"once","restoreOnRemove":true}]}}</STATE_UPDATE>',
-            "ONE-TIME RULES: a one-time effect ALREADY applied its stat change — never ALSO send a manual stat delta for the same change, and never re-add the effect to \"apply it again\". Removing (or letting expire) a one-time effect marked \"restores on removal\" AUTOMATICALLY gives the stat back — never send ANOTHER stat delta for that restoration.",
+            '<STATE_UPDATE>{"character":"Bruno","effects":{"add":[{"name":"Hunger","source":"debuff","stats":{"Energy":-1},"application":"minute"}],"remove":["Thorn in finger"]}}</STATE_UPDATE>',
+            "ONE-TIME RULES: a one-time effect ALREADY applied its stat change — never ALSO send a manual stat delta for the same change, and never re-add the effect to \"apply it again\". Removing (or letting expire) a one-time effect marked \"restores on removal\" AUTOMATICALLY gives the stat back — never send ANOTHER stat delta for that restoration. The same applies to \"turn\"/\"minute\" repeats: they fire on their own every turn / every game minute — never re-send their deltas.",
             "Effects shown as 'equipped' / remaining 'every turn' / 'every minute' with source [item] come from EQUIPPED ITEMS and run automatically (per-item modes: passive = constant while equipped, once = one-time on equip, turn/minute = repeating). Never re-declare such an effect in \"effects.add\" and never re-send its stat deltas: the item fires them on its own. Removing such an effect = unequipping the item.",
             "",
             "INVENTORY EXAMPLES:",
@@ -12318,7 +12370,7 @@ function renderCharacterStateBlock(character, state, isCurrentCharacter, skipSta
             '<STATE_UPDATE>{"character":"Bruno","inventory":{"remove":[{"name":"Potion","quantity":2}]}}</STATE_UPDATE>',
             '<STATE_UPDATE>{"character":"Bruno","inventory":{"remove":["Potion"]}}</STATE_UPDATE>',
             "Only items listed in the INVENTORY section exist for you: a rejected equip/unequip or 'not found' answer means the user locked the item or keeps it in a private storage — never retry, never invent such items.",
-            "The optional \"bag=<section>\" label on an item line is the item's inventory section (e.g. a stash): sections are USER-managed — never set, move or invent them, and updating an item never changes its section.",
+            "The optional \"group=<name>\" label on an item line is the item's inventory TAB (e.g. a stash): tabs are USER-managed — never set, move or invent them, and updating an item never changes its tab.",
             "",
             "Only one <STATE_UPDATE> block per response.",
             'Each state above belongs ONLY to the character named in its "character" field.',
@@ -14075,8 +14127,8 @@ function appendSkillsInventoryEffectsSections(lines, state) {
     const visibleInventory = getPromptVisibleInventory(state);
     if (visibleInventory.length) {
         for (const item of visibleInventory) {
-            const bag = String(item.bag || "").trim();
-            lines.push(`- ${item.name}: quantity=${item.quantity ?? 1}, equippable=${Boolean(item.equippable)}, equipped=${Boolean(item.equipped)}${bag ? `, bag=${bag}` : ""}, description=${item.description || ""}`);
+            const group = String(item.group || "").trim();
+            lines.push(`- ${item.name}: quantity=${item.quantity ?? 1}, equippable=${Boolean(item.equippable)}, equipped=${Boolean(item.equipped)}${group ? `, group=${group}` : ""}, description=${item.description || ""}`);
         }
     } else {
         lines.push("- None");
@@ -15222,6 +15274,9 @@ function prepareSchemaEffectsForPreset(effects, context = SillyTavern.getContext
 
             delete copy.startedAt;
             delete copy.expiresAt;
+            /* a repeating-minute effect must re-anchor to THIS chat's
+               clock, not replay ticks from the old one */
+            delete copy.nextTickAt;
             return copy;
         });
 }
@@ -15235,6 +15290,9 @@ function anchorRestoredEffects(effects, context = SillyTavern.getContext()) {
 
     return normalized.map(effect => {
         const copy = structuredClone(effect);
+
+        /* a repeating-minute effect re-anchors to THIS chat's clock */
+        delete copy.nextTickAt;
 
         if (copy.duration === null) {
             delete copy.startedAt;
@@ -18770,7 +18828,7 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
 
                 <section class="cs-section cs-tab-panel" ${panelAttrs("inventory")}>
                     <div class="cs-card">
-                        ${isEditing ? renderInventoryEditor(state) : renderInventoryView(state)}
+                        ${isEditing ? renderInventoryEditor(state) : renderInventoryView(state, entityKey)}
                     </div>
                 </section>
 
@@ -19509,10 +19567,6 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
         addInventoryEditorRow(overlay);
     });
 
-    document.getElementById("cs-bags-btn")?.addEventListener("click", () => {
-        openBagsModal(overlay);
-    });
-
     document.getElementById("cs-dict-skills")?.addEventListener("click", () => {
         openDictionaryPicker("skills", data => {
             const row = addSkillEditorRow(overlay);
@@ -19883,6 +19937,7 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
 const sheetUiMemory = {
     tab: "stats",
     groupByEntity: new Map(),
+    invGroupByEntity: new Map(),
     pendingRestore: null
 };
 
@@ -20953,13 +21008,34 @@ function wireSheetChrome(overlay) {
         }
 
         const groupTab = event.target.closest?.(".cs-group-tab");
-        if (groupTab && overlay.contains(groupTab)) {
+        if (groupTab && overlay.contains(groupTab) && groupTab.dataset.csGroup !== undefined) {
             const group = groupTab.dataset.csGroup || "__all__";
             overlay.querySelectorAll(".cs-group-tab").forEach(item => item.classList.toggle("active", item === groupTab));
             const list = overlay.querySelector(".cs-stat-list");
             if (list) list.dataset.csActiveGroup = group;
             sheetUiMemory.groupByEntity.set(overlay.dataset.characterKey || "", group);
             applyStatListFilter(overlay);
+            return;
+        }
+
+        /* Inventory group tabs (same pill look, data-cs-inv-group). */
+        const invTab = event.target.closest?.("[data-cs-inv-group]");
+        if (invTab && overlay.contains(invTab)) {
+            const group = invTab.dataset.csInvGroup || "__all__";
+            const tabs = overlay.querySelector(".cs-inv-tabs");
+            if (tabs) {
+                tabs.dataset.csActiveGroup = group;
+                tabs.querySelectorAll("[data-cs-inv-group]").forEach(item => item.classList.toggle("active", item === invTab));
+            }
+            sheetUiMemory.invGroupByEntity.set(overlay.dataset.characterKey || "", group);
+            applyInventoryGroupFilter(overlay);
+            return;
+        }
+
+        /* Eye on an inventory group tab: hide the group from the AI. */
+        const invEye = event.target.closest?.("[data-cs-inv-eye]");
+        if (invEye && overlay.contains(invEye)) {
+            void toggleInventoryGroupHidden(overlay, invEye.dataset.csInvEye || "");
             return;
         }
 
@@ -21001,6 +21077,7 @@ function wireSheetChrome(overlay) {
 
     /* initial group visibility */
     applyStatListFilter(overlay);
+    applyInventoryGroupFilter(overlay);
 }
 
 /* =========================================================
@@ -22861,7 +22938,7 @@ function readEditorFormIntoState(overlay, state) {
 
         if (!name && !description.trim()) continue;
 
-        const bag = row.querySelector(".cs-edit-item-bag")?.value.trim() || "";
+        const group = row.querySelector(".cs-edit-item-group")?.value.trim() || "";
 
         state.inventory.push({
             name: name || "Unnamed Item",
@@ -22869,7 +22946,7 @@ function readEditorFormIntoState(overlay, state) {
             description,
             equippable,
             equipped,
-            bag,
+            group,
             aiCanEquip: row.querySelector(".cs-edit-item-ai-equip")?.checked !== false,
             aiCanUnequip: row.querySelector(".cs-edit-item-ai-unequip")?.checked !== false,
             effects: readItemEffectsFromRow(row, previousItemsByName.get(name)?.effects || [])
@@ -22877,7 +22954,7 @@ function readEditorFormIntoState(overlay, state) {
     }
 
     state.inventory = normalizeInventory(state.inventory);
-    state.inventoryBags = normalizeInventoryBags(state.inventoryBags, state.inventory);
+    state.inventoryGroups = normalizeInventoryGroups(state.inventoryGroups, state.inventory);
 
     state.customText =
         overlay.querySelector("#cs-edit-custom")?.value || "";
@@ -23435,32 +23512,110 @@ function readItemEffectsFromRow(row, previousEffects = []) {
     return effects;
 }
 
-function renderInventoryView(state) {
+/* Inventory GROUP layout: group names in insertion order + item counts.
+   Mirrors the stat groups; "" (main inventory) is not a tab of its own. */
+function getInventoryGroupLayout(state) {
+    const order = [];
+    const counts = new Map();
+
+    for (const item of state?.inventory || []) {
+        const group = String(item?.group || "").trim();
+        if (!group) continue;
+        if (!counts.has(group)) {
+            counts.set(group, 0);
+            order.push(group);
+        }
+        counts.set(group, counts.get(group) + 1);
+    }
+
+    return { order, counts };
+}
+
+/* Pure-DOM group visibility for the inventory cards (no re-render). */
+function applyInventoryGroupFilter(overlay) {
+    const tabs = overlay.querySelector(".cs-inv-tabs");
+    if (!tabs) return;
+
+    const group = tabs.dataset.csActiveGroup || "__all__";
+    overlay.querySelectorAll("[data-cs-inv-group-of]").forEach(card => {
+        const cardGroup = card.dataset.csInvGroupOf ?? "";
+        card.classList.toggle("cs-group-table-hidden", group !== "__all__" && cardGroup !== group);
+    });
+}
+
+/* Eye on a group tab: hide the whole group from the AI (persisted).
+   The items stay fully visible and editable for the USER. */
+async function toggleInventoryGroupHidden(overlay, groupName) {
+    const character = overlay._character;
+    if (!character || !groupName) return;
+
+    const context = SillyTavern.getContext();
+    let state = null;
+    let entityKey = "";
+
+    if (isUserEntity(character)) {
+        const stored = getStoredUserState(context);
+        if (!stored) return;
+        state = normalizeRuntimeState(stored);
+        entityKey = USER_STATE_KEY;
+    } else {
+        state = await ensureCharacterState(character, false);
+        if (!state) return;
+        entityKey = getCharacterKey(character);
+    }
+
+    state.inventoryGroups = normalizeInventoryGroups(state.inventoryGroups, state.inventory);
+    if (!state.inventoryGroups[groupName]) state.inventoryGroups[groupName] = { hidden: false };
+    state.inventoryGroups[groupName].hidden = !state.inventoryGroups[groupName].hidden;
+
+    pushAuditEntry(context, {
+        k: entityKey,
+        src: "manual",
+        sec: "inventory",
+        f: `${groupName}: hidden=${state.inventoryGroups[groupName].hidden}`,
+        op: "update"
+    });
+
+    await saveChatState(context);
+
+    /* in-place sheet refresh */
+    const sheet = document.getElementById("character-state-overlay");
+    if (sheet) {
+        const viewed = sheet._character;
+        sheet.remove();
+        await openCharacterSheet("view", viewed);
+    }
+}
+
+function renderInventoryView(state, entityKey = null) {
     if (!Array.isArray(state.inventory) || !state.inventory.length) {
         return `<div class="cs-empty-card"><div class="cs-empty-text">${escapeHtml(csT("No items"))}</div></div>`;
     }
 
-    /* Group by bag: the default inventory first, then named bags with a
-       header (a hidden bag gets an "invisible to AI" badge). */
-    const bags = [""];
-    for (const item of state.inventory) {
-        const bag = String(item.bag || "").trim();
-        if (bag && !bags.includes(bag)) bags.push(bag);
-    }
+    /* Groups are TABS like the stat groups: "All" + one tab per group.
+       The eye on a group tab hides that whole group from the AI; items of
+       a hidden group never enter prompts and AI updates on them bounce. */
+    const { order, counts } = getInventoryGroupLayout(state);
+    const remembered = sheetUiMemory.invGroupByEntity.get(entityKey);
+    const activeGroup = remembered === "__all__" || order.includes(remembered) ? remembered : "__all__";
 
-    return bags.map(bag => {
-        const items = state.inventory.filter(item => String(item.bag || "").trim() === bag);
-        const hidden = bag && state.inventoryBags?.[bag]?.hidden === true;
-        const header = bag ? `
-            <div class="cs-item-bag-header">
-                <span class="cs-item-bag-name">${renderRichText(bag)}</span>
-                <span class="cs-item-bag-badge" title="${csH("Hidden from the AI")}">${hidden ? "🚫 " + csH("hidden from AI") : "👁 " + csH("visible to AI")}</span>
-            </div>` : "";
+    const tabs = order.length ? `
+        <div class="cs-group-tabs cs-inv-tabs" role="tablist" data-cs-active-group="${escapeHtml(activeGroup)}">
+            <button class="cs-group-tab${activeGroup === "__all__" ? " active" : ""}" type="button" data-cs-inv-group="__all__">${escapeHtml(csT("All"))}<span class="cs-group-count">${state.inventory.length}</span></button>
+            ${order.map(group => {
+                const hidden = state.inventoryGroups?.[group]?.hidden === true;
+                return `
+                <span class="cs-inv-tab-wrap">
+                    <button class="cs-group-tab${group === activeGroup ? " active" : ""}" type="button" data-cs-inv-group="${escapeHtml(group)}">${escapeHtml(group)}<span class="cs-group-count">${counts.get(group)}</span></button>
+                    <button class="cs-inv-eye${hidden ? " is-hidden" : ""}" type="button" data-cs-inv-eye="${escapeHtml(group)}" title="${hidden ? csH("Hidden from the AI — click to show it to the AI") : csH("Visible to the AI — click to hide the whole group from the AI")}">${hidden ? "🚫" : "👁"}</button>
+                </span>`;
+            }).join("")}
+        </div>` : "";
 
-        const body = items.map(item => {
-            const equipBadge = item.equippable
-                ? `<span class="${item.equipped ? "cs-equipped-check" : "cs-equipped-cross"}" title="${item.equipped ? csH("Equipped") : csH("Not equipped")}">${item.equipped ? "✓" : "✕"}</span>`
-                : "";
+    const cards = state.inventory.map(item => {
+        const equipBadge = item.equippable
+            ? `<span class="${item.equipped ? "cs-equipped-check" : "cs-equipped-cross"}" title="${item.equipped ? csH("Equipped") : csH("Not equipped")}">${item.equipped ? "✓" : "✕"}</span>`
+            : "";
 
         const effectTags = Array.isArray(item.effects) && item.effects.length
             ? item.effects.map(effect => {
@@ -23485,31 +23640,31 @@ function renderInventoryView(state) {
             }).join("")
             : "";
 
-            const lockTag = item.aiCanEquip === false || item.aiCanUnequip === false
-                ? `<span class="cs-item-effect-tag" title="${csH("AI equip permissions (user-set)")}${item.aiCanEquip === false ? " · " + csH("AI cannot equip") : ""}${item.aiCanUnequip === false ? " · " + csH("AI cannot unequip") : ""}">🔒</span>`
-                : "";
+        const lockTag = item.aiCanEquip === false || item.aiCanUnequip === false
+            ? `<span class="cs-item-effect-tag" title="${csH("AI equip permissions (user-set)")}${item.aiCanEquip === false ? " · " + csH("AI cannot equip") : ""}${item.aiCanUnequip === false ? " · " + csH("AI cannot unequip") : ""}">🔒</span>`
+            : "";
 
-            return `
-                <div class="cs-item-card">
-                    <div class="cs-item-main">
-                        <div class="cs-item-name">${renderRichText(item.name || "")}</div>
-                        <div class="cs-item-description">${renderRichText(item.description || "")}</div>
-                        ${effectTags ? `<div class="cs-item-effects">${effectTags}</div>` : ""}
-                    </div>
+        const group = String(item.group || "").trim();
 
-                    <div class="cs-item-right">
-                        <div class="cs-item-quantity">x${escapeHtml(item.quantity ?? 1)}</div>
-                        ${equipBadge}
-                        ${lockTag}
-                    </div>
+        return `
+            <div class="cs-item-card" data-cs-inv-group-of="${escapeHtml(group)}">
+                <div class="cs-item-main">
+                    <div class="cs-item-name">${renderRichText(item.name || "")}</div>
+                    <div class="cs-item-description">${renderRichText(item.description || "")}</div>
+                    ${effectTags ? `<div class="cs-item-effects">${effectTags}</div>` : ""}
                 </div>
-            `;
-        }).join("");
 
-        return header + body;
+                <div class="cs-item-right">
+                    <div class="cs-item-quantity">x${escapeHtml(item.quantity ?? 1)}</div>
+                    ${equipBadge}
+                    ${lockTag}
+                </div>
+            </div>
+        `;
     }).join("");
-}
 
+    return `${tabs}<div class="cs-inv-list">${cards}</div>`;
+}
 
 function renderInventoryEditor(state) {
     const inventory = Array.isArray(state.inventory) ? state.inventory : [];
@@ -23583,12 +23738,12 @@ function renderInventoryEditor(state) {
                 </div>
 
                 <input
-                    class="text_pole cs-edit-item-bag"
+                    class="text_pole cs-edit-item-group"
                     type="text"
-                    value="${escapeHtml(item.bag || "")}"
-                    placeholder="${csH("Inventory section (empty = main)")}"
-                    title="${csH("Item's inventory section — use the Bags button to manage sections and visibility")}"
-                    list="cs-bag-name-list"
+                    value="${escapeHtml(item.group || "")}"
+                    placeholder="${csH("Inventory group (empty = main)")}"
+                    title="${csH("Item's inventory tab — the eye on the sheet tab hides the whole group from the AI")}"
+                    list="cs-inv-group-list"
                 />
 
                 <div class="cs-item-effects-host">${renderItemEffectsEditorHtml(item.effects, statNames)}</div>
@@ -23627,11 +23782,11 @@ function renderInventoryEditor(state) {
         </div>
     `).join("");
 
-    const bagNames = [...new Set(inventory.map(item => String(item?.bag || "").trim()).filter(Boolean))];
+    const groupNames = [...new Set(inventory.map(item => String(item?.group || "").trim()).filter(Boolean))];
 
     return `
         <div id="cs-edit-inventory">
-            <datalist id="cs-bag-name-list">${bagNames.map(name => `<option value="${escapeHtml(name)}"></option>`).join("")}</datalist>
+            <datalist id="cs-inv-group-list">${groupNames.map(name => `<option value="${escapeHtml(name)}"></option>`).join("")}</datalist>
             ${rows}
         </div>
 
@@ -23642,14 +23797,6 @@ function renderInventoryEditor(state) {
                 type="button"
             >
                 + ${csH("Add Item")}
-            </button>
-            <button
-                id="cs-bags-btn"
-                class="cs-add-block-btn"
-                type="button"
-                title="${csH("Manage inventory sections and their visibility to the AI")}"
-            >
-                🎒 ${csH("Bags")}
             </button>
             <button
                 id="cs-dict-items"
@@ -23669,136 +23816,6 @@ function renderInventoryEditor(state) {
             </button>
         </div>
     `;
-}
-
-
-/* Inventory sections ("bags") manager: rename, hide from the AI, delete.
-   Works on the editor's DOM (bag inputs) + the edit state's inventoryBags
-   meta so a normal editor Save persists everything. */
-function openBagsModal(overlay) {
-    document.getElementById("cs-bags-modal-overlay")?.remove();
-
-    const editState = overlay?._editState;
-    if (!editState || typeof editState !== "object") return;
-
-    if (!editState.inventoryBags || typeof editState.inventoryBags !== "object") {
-        editState.inventoryBags = {};
-    }
-
-    const rowBagValues = () => [...overlay.querySelectorAll(".cs-edit-item-bag")]
-        .map(input => input.value.trim())
-        .filter(Boolean);
-
-    const bagNames = () => [...new Set([
-        ...Object.keys(editState.inventoryBags),
-        ...rowBagValues()
-    ])];
-
-    const modal = document.createElement("div");
-    modal.id = "cs-bags-modal-overlay";
-
-    const renderRows = () => {
-        const names = bagNames();
-
-        return names.length ? names.map(name => `
-            <div class="cs-choice-row cs-bag-row" data-bag="${escapeHtml(name)}">
-                <input class="text_pole cs-bag-name" type="text" value="${escapeHtml(name)}" placeholder="${csH("Section name")}" />
-                <label class="cs-equipped-row" title="${csH("A hidden section is invisible to the AI: its items never enter prompts and AI updates targeting them are rejected")}">
-                    <input class="cs-bag-hidden" type="checkbox" ${editState.inventoryBags[name]?.hidden === true ? "checked" : ""} />
-                    <span>${csH("Hidden from AI")}</span>
-                </label>
-                <button class="menu_button cs-bag-delete" type="button" title="${csH("Delete this section — its items move to the main inventory")}">🗑</button>
-            </div>
-        `).join("") : `<div class="cs-effect-no-stats-hint">${csH("No sections yet — type a section name on an item row to create one.")}</div>`;
-    };
-
-    modal.innerHTML = `
-        <div class="cs-add-stat-modal" style="width:min(560px,94vw);">
-            <div class="cs-add-stat-header">
-                <div>
-                    <div class="cs-add-stat-title">🎒 ${csH("Inventory sections")}</div>
-                    <div class="cs-add-stat-subtitle">${csH("Split the inventory into sections (e.g. a stash). A hidden section is invisible to the AI.")}</div>
-                </div>
-                <div class="cs-dict-header-actions">
-                    <button class="cs-icon-btn cs-close-icon" type="button">×</button>
-                </div>
-            </div>
-            <div class="cs-add-stat-content">
-                <div id="cs-bags-rows">${renderRows()}</div>
-            </div>
-            <div class="cs-add-stat-footer">
-                <button class="cs-chip cs-chip-soft" type="button" data-action="add">${csH("＋ Section")}</button>
-                <button class="cs-chip cs-chip-accent" type="button" data-action="done">💾 ${csH("Done")}</button>
-            </div>
-        </div>
-    `;
-
-    document.body.appendChild(modal);
-
-    const rowsContainer = modal.querySelector("#cs-bags-rows");
-
-    const rerender = () => {
-        rowsContainer.innerHTML = renderRows();
-    };
-
-    modal.addEventListener("click", async event => {
-        if (event.target === modal) return modal.remove();
-
-        const action = event.target.closest?.("[data-action]")?.dataset.action;
-        if (action === "done") return modal.remove();
-
-        if (action === "add") {
-            const name = csT("Section") + " " + (bagNames().length + 1);
-            editState.inventoryBags[name] = { hidden: false };
-            rerender();
-            rowsContainer.lastElementChild?.querySelector(".cs-bag-name")?.focus();
-            return;
-        }
-
-        const deleteButton = event.target.closest?.(".cs-bag-delete");
-        if (deleteButton) {
-            const row = deleteButton.closest(".cs-bag-row");
-            const name = row?.dataset.bag || "";
-            if (name && await csConfirm(csT("Delete \"{name}\"? Its items move to the main inventory.", { name }))) {
-                delete editState.inventoryBags[name];
-                overlay.querySelectorAll(".cs-edit-item-bag").forEach(input => {
-                    if (input.value.trim() === name) input.value = "";
-                });
-                rerender();
-            }
-            return;
-        }
-    });
-
-    rowsContainer.addEventListener("change", event => {
-        const row = event.target.closest?.(".cs-bag-row");
-        if (!row) return;
-        const name = row.dataset.bag;
-
-        if (event.target.classList.contains("cs-bag-hidden")) {
-            if (!editState.inventoryBags[name]) editState.inventoryBags[name] = { hidden: false };
-            editState.inventoryBags[name].hidden = event.target.checked;
-        }
-    });
-
-    rowsContainer.addEventListener("input", event => {
-        if (!event.target.classList.contains("cs-bag-name")) return;
-        const row = event.target.closest(".cs-bag-row");
-        const oldName = row?.dataset.bag;
-        const newName = event.target.value.trim();
-        if (!oldName || newName === oldName) return;
-
-        /* Rename the meta entry and every item row that used the old name. */
-        const meta = editState.inventoryBags[oldName] || { hidden: false };
-        delete editState.inventoryBags[oldName];
-        if (newName) editState.inventoryBags[newName] = meta;
-
-        overlay.querySelectorAll(".cs-edit-item-bag").forEach(input => {
-            if (input.value.trim() === oldName) input.value = newName;
-        });
-
-        row.dataset.bag = newName;
-    });
 }
 
 
@@ -23861,12 +23878,12 @@ function addInventoryEditorRow(overlay, anchorRow = null, position = null) {
             </div>
 
             <input
-                class="text_pole cs-edit-item-bag"
+                class="text_pole cs-edit-item-group"
                 type="text"
                 value=""
-                placeholder="${csH("Inventory section (empty = main)")}"
-                title="${csH("Item's inventory section — use the Bags button to manage sections and visibility")}"
-                list="cs-bag-name-list"
+                placeholder="${csH("Inventory group (empty = main)")}"
+                title="${csH("Item's inventory tab — the eye on the sheet tab hides the whole group from the AI")}"
+                list="cs-inv-group-list"
             />
 
             <div class="cs-item-effects-host">${renderItemEffectsEditorHtml([], editorStatNames)}</div>

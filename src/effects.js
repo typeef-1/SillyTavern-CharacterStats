@@ -34,6 +34,44 @@ export function normalizeEffect(effect, index = 0) {
         ? Math.max(rawDuration > 0 ? 1 : 0, Math.round(rawDuration * (unitScale || 1)))
         : null;
 
+    /* v3.2: "when it fires" is orthogonal to "when it ends".
+       application:
+         "continuous" — live delta while the effect is active (old default)
+         "once"       — deltas applied once immediately (optional restore)
+         "turn"/"minute" — the deltas RE-APPLY every assistant turn / every
+                        elapsed game minute (cumulative drains like Hunger).
+       Internally the repeating modes are stored as application "once" plus
+       `repeating: "turns"|"minutes"` — the same shape materialized item
+       effects already use, so the expiry pass covers both. */
+    const rawApplication = String(effect.application ?? "").trim().toLowerCase();
+    let application = "continuous";
+    let repeating = null;
+
+    if (rawApplication === "once") {
+        application = "once";
+    } else if (rawApplication === "turn" || rawApplication === "turns") {
+        application = "once";
+        repeating = "turns";
+    } else if (rawApplication === "minute" || rawApplication === "minutes") {
+        application = "once";
+        repeating = "minutes";
+    }
+
+    if (!repeating && (effect.repeating === "turns" || effect.repeating === "minutes")) {
+        application = "once";
+        repeating = effect.repeating;
+    }
+
+    /* Time anchors are a TRISTATE: null = not anchored yet (the effect is
+       declared before any clock exists), a number = anchored. `Number(null)`
+       is 0, so the old check turned every missing anchor into minute 0 and
+       minute effects expired the instant a clock appeared. */
+    const anchor = value => {
+        if (value === null || value === undefined || value === "") return null;
+        const n = Number(value);
+        return Number.isFinite(n) ? n : null;
+    };
+
     const normalized = {
         id: String(effect.id ?? "").trim() || `${source}-${name}-${index}`,
         name,
@@ -41,15 +79,13 @@ export function normalizeEffect(effect, index = 0) {
         stats,
         unit,
         duration,
-        startedAt: Number.isFinite(Number(effect.startedAt)) ? Number(effect.startedAt) : null,
-        expiresAt: Number.isFinite(Number(effect.expiresAt)) ? Number(effect.expiresAt) : null,
+        startedAt: anchor(effect.startedAt),
+        expiresAt: anchor(effect.expiresAt),
         description: String(effect.description ?? ""),
-        /* "continuous" = the delta is read from stats while the effect is
-           active (old behaviour). "once" = the deltas were applied to the
-           stat Base once when the effect was added; `applied` remembers the
-           real change so removal can optionally give it back. */
-        application: effect.application === "once" ? "once" : "continuous"
+        application
     };
+
+    if (repeating) normalized.repeating = repeating;
 
     if (normalized.application === "once") {
         normalized.restoreOnRemove = effect.restoreOnRemove !== false;
@@ -74,9 +110,6 @@ export function normalizeEffect(effect, index = 0) {
     }
     if (typeof effect.itemEffectId === "string" && effect.itemEffectId.trim()) {
         normalized.itemEffectId = effect.itemEffectId.trim();
-    }
-    if (effect.repeating === "turns" || effect.repeating === "minutes") {
-        normalized.repeating = effect.repeating;
     }
     if (Number.isFinite(Number(effect.nextTickAt)) && effect.nextTickAt !== null && effect.nextTickAt !== "") {
         normalized.nextTickAt = Number(effect.nextTickAt);
@@ -184,8 +217,8 @@ export function getEffectDeltaForStat(state, statName) {
     let total = 0;
 
     for (const effect of getActiveEffects(state)) {
-        /* One-time and repeating item effects already changed stat Base —
-           they are not an always-on delta. */
+        /* One-time and repeating effects already changed the stat's
+           current value (mod) — they are not an always-on delta. */
         if (effect.application === "once" || effect.repeating) continue;
 
         const rawDelta = Number(effect.stats?.[statName]);

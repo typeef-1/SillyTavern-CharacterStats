@@ -83,10 +83,13 @@ export function normalizeInventoryItem(item) {
         description: String(item.description ?? ""),
         equippable,
         equipped: equippable && Boolean(item.equipped),
-        /* Inventory section (bag) name; "" = the default inventory.
-           Sections themselves (incl. their hidden flag) live in
-           state.inventoryBags — user-owned, never set by the AI. */
-        bag: typeof item.bag === "string" && item.bag.trim() ? item.bag.trim() : "",
+        /* Inventory GROUP (tab) name; "" = the default inventory. Groups
+           themselves (incl. their hidden flag) live in
+           state.inventoryGroups — user-owned, never set by the AI.
+           Legacy "bag" sections migrate transparently. */
+        group: typeof item.group === "string" && item.group.trim() ? item.group.trim()
+            : typeof item.bag === "string" && item.bag.trim() ? item.bag.trim()
+            : "",
         /* AI equip permissions (user-owned): may the model equip /
            unequip this item by itself? Manual UI edits always allowed. */
         aiCanEquip: item.aiCanEquip !== false,
@@ -124,8 +127,8 @@ export function normalizeInventory(inventory) {
             result[index].equippable =
                 result[index].equippable || normalized.equippable;
 
-            if (normalized.bag) {
-                result[index].bag = normalized.bag;
+            if (normalized.group) {
+                result[index].group = normalized.group;
             }
 
             if (result[index].equippable && normalized.equipped) {
