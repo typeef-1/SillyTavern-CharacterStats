@@ -4129,6 +4129,17 @@ function openClockEditor() {
         const result = applyGameTimeUpdate(context, minutes, "manual", context.chat?.length ?? 0);
         setTimePaused(context, Boolean(field("cs-clock-paused")?.checked));
 
+        if (result && result.changed) {
+            /* A manual clock jump must be reflected in per-minute
+               repeating effects: run the minutes-only catch-up pass
+               (turn-based effects tick once per assistant turn, by design). */
+            const messageIndex = context.chat?.length ?? -1;
+            const expiredNow = runEffectExpiry(context, messageIndex, { turns: false });
+            if (reportExpiredEffects(context, expiredNow)) {
+                /* stat/effect state changed; saveChatState below persists it */
+            }
+        }
+
         await saveChatState(context);
         refreshGameTimeBadgeIfOpen();
         overlay.remove();
